@@ -92,6 +92,7 @@ impl Drop for Slot {
 
 pub enum Input {
     Motion,
+    PointerLeave,
     Button(u32, bool),
     Wheel(i32),
     Key(u32, String),
@@ -765,7 +766,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Window {
             } => w.move_to(surface_x as i32, surface_y as i32),
             Leave { .. } => {
                 w.serial = 0;
-                w.move_to(-1, -1)
+                w.app.cursor = (-1, -1);
+                w.event(Input::PointerLeave)
             }
             Button {
                 serial,

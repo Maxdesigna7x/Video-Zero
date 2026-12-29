@@ -12,6 +12,50 @@ pub use std::{
 };
 pub use {libc, rfd, url::Url};
 pub type Fallible<T = ()> = Result<T, Box<dyn std::error::Error>>;
+/// Driven by Wayland events and the existing poll deadline, never a polling thread.
+pub struct OverlayTimer {
+    delay: Duration,
+    end: Option<Instant>,
+}
+impl Default for OverlayTimer {
+    fn default() -> Self {
+        let ms = std::env::var("ZERO_UI_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|ms| (100..=3_600_000).contains(ms))
+            .unwrap_or(2000);
+        Self {
+            delay: Duration::from_millis(ms),
+            end: None,
+        }
+    }
+}
+impl OverlayTimer {
+    pub fn visible(&self) -> bool {
+        self.end.is_some()
+    }
+    pub fn show(&mut self, u: &mut Ui) {
+        if !self.visible() {
+            u.dirty();
+        }
+        self.end = Some(Instant::now() + self.delay);
+    }
+    pub fn hide(&mut self, u: &mut Ui) {
+        if self.end.take().is_some() {
+            u.dirty();
+        }
+    }
+    pub fn tick(&mut self, u: &mut Ui, now: Instant, next: Instant) -> Instant {
+        if let Some(end) = self.end {
+            if now < end {
+                return next.min(end);
+            }
+            self.hide(u);
+        }
+        next
+    }
+}
+
 pub fn local(s: &str) -> Option<PathBuf> {
     Url::parse(s).ok()?.to_file_path().ok()
 }

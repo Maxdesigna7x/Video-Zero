@@ -208,13 +208,16 @@ impl<M: Media> App for Accessible<M> {
                 return;
             }
             Input::Focus(f) => self.adapter.update_window_focus_state(f),
-            Input::Button(..) | Input::Key(..) => self.focus = None,
+            Input::PointerLeave | Input::Button(..) | Input::Key(..) => self.focus = None,
             _ => {}
         }
         self.app.input(u, e)
     }
     fn draw(&mut self, u: &Ui, c: &mut Canvas, slot: usize, fresh: bool) {
         self.app.draw(u, c, slot, fresh);
+        if self.app.controls().0.is_empty() {
+            self.focus = None;
+        }
         if let Some(i) = self.focus
             && let Some((r, _)) = self.app.controls().0.get(i)
         {

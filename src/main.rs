@@ -22,8 +22,7 @@ struct Video {
     b: Controls,
     menu: &'static str,
     full: bool,
-    visible: bool,
-    until: Instant,
+    overlay_timer: OverlayTimer,
     drag: &'static str,
     pressed: Option<(i32, i32)>,
     last: Option<Instant>,
@@ -35,13 +34,8 @@ struct Video {
     above: bool,
 }
 impl Video {
-    fn reveal(&mut self) {
-        self.visible = true;
-        self.until = Instant::now() + Duration::from_millis(2400)
-    }
     fn open(&mut self, path: PathBuf) -> Fallible {
         self.menu = "";
-        self.reveal();
         if path.extension().is_some_and(|e| {
             ["srt", "ass", "vtt", "ssa", "sub"]
                 .contains(&e.to_string_lossy().to_ascii_lowercase().as_str())
@@ -81,6 +75,7 @@ impl Video {
                 if id == "menu" {
                     self.above = preference("video-above");
                 }
+                self.overlay_timer.show(u);
                 self.menu = id;
                 self.page = 0
             }
@@ -418,7 +413,18 @@ impl App for Video {
     }
     fn input(&mut self, u: &mut Ui, e: Input) {
         u.dirty();
-        self.reveal();
+        match &e {
+            Input::PointerLeave => {
+                self.overlay_timer.hide(u);
+                self.volume_until = None;
+                self.pressed = None;
+                self.drag = "";
+                self.menu = "";
+                return;
+            }
+            Input::Motion | Input::Button(..) | Input::Wheel(_) => self.overlay_timer.show(u),
+            _ => {}
+        }
         let id = match e {
             Input::Button(_, false) => {
                 self.pressed = None;
@@ -547,17 +553,11 @@ impl App for Video {
                 timeout = timeout.min(end)
             }
         }
-        if self.visible
-            && !self.p.paused
-            && self.menu.is_empty()
-            && self.drag.is_empty()
-            && !self.b.hit(u.cursor).is_some_and(|id| id != "move")
-        {
-            if now < self.until {
-                return self.until.min(timeout);
+        if self.drag.is_empty() && self.pressed.is_none() {
+            timeout = self.overlay_timer.tick(u, now, timeout);
+            if !self.overlay_timer.visible() && !matches!(self.menu, "help" | "about") {
+                self.menu = "";
             }
-            self.visible = false;
-            u.dirty()
         }
         timeout
     }
@@ -589,11 +589,30 @@ impl App for Video {
             if let Err(e) = p.paint(c) {
                 c.center(Rect(10, 80, w - 20, 40), &e.to_string(), 17, WHITE)
             }
-            if !self.visible && !p.paused && p.error.is_empty() {
+            let compact = h < 292 || w < 400;
+            let show = self.overlay_timer.visible() || !self.menu.is_empty() || !p.error.is_empty();
+            if show {
+                shade(c);
+            }
+            if self.volume_until.is_some() {
+                let volume = volume_icon(p);
+                let hud = if compact {
+                    Rect(44, 4, 92, 38)
+                } else {
+                    Rect(18, 56, 116, 40)
+                };
+                overlay(c, hud, 13, 0, 172);
+                symbol(c, Rect(hud.0, hud.1, 32, hud.3), volume);
+                c.center(
+                    Rect(hud.0 + 30, hud.1, hud.2 - 32, hud.3),
+                    &format!("{:.0} %", if p.mute { 0. } else { p.volume * 100. }),
+                    217,
+                    WHITE,
+                );
+            }
+            if !show {
                 return;
             }
-            shade(c);
-            let compact = h < 292 || w < 400;
             let (x, y) = (w / 2, if compact { (h - 10) / 2 } else { h / 2 - 24 });
             let side = if compact { 40 } else { 50 };
             let step = if compact { 48 } else { 59 };
@@ -628,21 +647,6 @@ impl App for Video {
             };
             b.button(u, c, Rect(vx, vy, 36, 36), "volume", volume);
             b.button(u, c, Rect(vx + 36, vy, 36, 36), "settings", "");
-            if self.volume_until.is_some() {
-                let hud = if compact {
-                    Rect(44, 4, 92, 38)
-                } else {
-                    Rect(18, 56, 116, 40)
-                };
-                overlay(c, hud, 13, 0, 172);
-                symbol(c, Rect(hud.0, hud.1, 32, hud.3), volume);
-                c.center(
-                    Rect(hud.0 + 30, hud.1, hud.2 - 32, hud.3),
-                    &format!("{:.0} %", if p.mute { 0. } else { p.volume * 100. }),
-                    217,
-                    WHITE,
-                );
-            }
             let line = if compact { h - 50 } else { h - 64 };
             let r = Rect(34, line, w - 68, 4);
             slider(c, r, p.pos / p.duration.max(0.001));
@@ -704,8 +708,7 @@ fn main() -> Fallible {
         b: Controls::default(),
         menu: "",
         full: false,
-        visible: true,
-        until: Instant::now(),
+        overlay_timer: OverlayTimer::default(),
         drag: "",
         pressed: None,
         last: None,
@@ -743,8 +746,7 @@ fn panels() {
         b: Controls::default(),
         menu: "",
         full: false,
-        visible: true,
-        until: Instant::now(),
+        overlay_timer: OverlayTimer::default(),
         drag: "",
         pressed: None,
         last: None,
@@ -791,6 +793,7 @@ fn panels() {
     );
     v.menu = "";
     v.p.resume = 75.;
+    v.input(&mut u, Input::Motion);
     for (width, height) in [(288, 162), (320, 180), (320, 560), (640, 292), (848, 477)] {
         u.width = width;
         u.height = height;
@@ -805,6 +808,34 @@ fn panels() {
     v.p.ended = true;
     ui::draw(&mut v, &u);
     assert_eq!(v.b.hit((u.width / 2, u.height / 2 - 24)), Some("restart"));
+    u.cursor = (u.width / 2, u.height / 2 - 24);
+    v.p.paused = true;
+    v.input(&mut u, Input::Motion);
+    let now = Instant::now();
+    let end = v.tick(&mut u, now, &mut vec![]);
+    assert!(end > now);
+    v.tick(&mut u, end - Duration::from_millis(1), &mut vec![]);
+    assert!(v.overlay_timer.visible());
+    v.menu = "settings";
+    v.tick(&mut u, end, &mut vec![]);
+    assert_eq!(v.menu, "");
+    assert!(!v.overlay_timer.visible());
+    v.input(&mut u, Input::Motion);
+    assert!(v.overlay_timer.visible());
+    v.input(&mut u, Input::PointerLeave);
+    v.input(&mut u, Input::Focus(true));
+    assert!(!v.overlay_timer.visible());
+    let mut pixels = vec![0; (u.width * u.height) as usize];
+    let mut font = Type::new(false);
+    let mut canvas = Canvas {
+        p: &mut pixels,
+        w: u.width,
+        h: u.height,
+        k: 1,
+        font: &mut font,
+    };
+    v.draw(&u, &mut canvas, 0, true);
+    assert!(v.b.0.is_empty());
     v.p.sample = None;
     v.p.ended = false;
     for on in [true, false] {

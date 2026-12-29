@@ -74,3 +74,8 @@ Para repetir los doce casos desde la raíz del proyecto se puede usar `cargo tes
 ## Licencia y recursos
 
 El código está disponible bajo [GPL-3.0-or-later](COPYING). El motor de ventanas procede de [Mission Center Zero](https://github.com/Maxdesigna7x/Mission-Center-Zero). Los [iconos simbólicos](media-zero/icons/README.md) conservan sus licencias de origen. El icono de la aplicación se distribuye como parte de su identidad gráfica.
+
+
+## Controles superpuestos
+
+Al salir el puntero de la ventana o tras dos segundos sin movimiento se ocultan los controles. Mueve el ratón para volver a mostrarlos. Para cambiar el intervalo, define `ZERO_UI_TIMEOUT_MS` en milisegundos antes de iniciar la aplicación, por ejemplo `ZERO_UI_TIMEOUT_MS=3500 video-zero`. Se admiten valores entre 100 y 3600000.
