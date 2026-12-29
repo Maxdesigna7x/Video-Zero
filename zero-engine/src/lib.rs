@@ -151,6 +151,9 @@ pub trait App {
         false
     }
     fn configure_bounds(&mut self, _width: i32, _height: i32, _scale: i32) {}
+    fn allow_edge_resize(&self) -> bool {
+        true
+    }
     fn media_window(&self) -> bool {
         false
     }
@@ -233,7 +236,7 @@ impl Window {
     }
     fn edge(&self) -> Edge {
         let (x, y) = self.app.cursor;
-        if self.app.fixed || self.max || x < 0 || y < 0 {
+        if self.app.fixed || self.max || x < 0 || y < 0 || !self.model.allow_edge_resize() {
             return Edge::None;
         }
         let (l, r, t, b) = (

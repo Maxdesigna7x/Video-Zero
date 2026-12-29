@@ -149,6 +149,9 @@ impl<M: Media> App for Accessible<M> {
     fn configure_bounds(&mut self, w: i32, h: i32, k: i32) {
         self.sizing.bounds = (w, h, k)
     }
+    fn allow_edge_resize(&self) -> bool {
+        self.app.allow_edge_resize()
+    }
     fn media_window(&self) -> bool {
         true
     }

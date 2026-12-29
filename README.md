@@ -41,7 +41,8 @@ En el menú ⋮, selecciona **Siempre en primer plano** para activar o desactiva
 | Volumen y silencio | ↑ ↓, rueda, M |
 | Pantalla completa | Doble clic, Intro (también del teclado numérico), F o F11 |
 | Velocidad | [ y ] o menú de ajustes |
-| Audio, subtítulos, repetir y rotar | Engranaje o botón derecho |
+| Audio, subtítulos, repetir y rotar | Engranaje |
+| Cerrar la ventana | Clic derecho y luego clic izquierdo sin mover el puntero. Esc o un clic fuera de la X cancela el cierre. |
 | Ver tiempo restante | Pulsar duración |
 | Guardar fotograma PNG | Ctrl+Alt+S |
 | Ayuda y salir | F1 y Q |

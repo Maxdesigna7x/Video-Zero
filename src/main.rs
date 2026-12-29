@@ -21,6 +21,7 @@ struct Video {
     p: Player,
     b: Controls,
     menu: &'static str,
+    quick_close: Rect,
     full: bool,
     overlay_timer: OverlayTimer,
     drag: &'static str,
@@ -34,8 +35,14 @@ struct Video {
     above: bool,
 }
 impl Video {
-    fn open(&mut self, path: PathBuf) -> Fallible {
+    fn dismiss_popup(&mut self) {
+        if self.menu == "quick-close" {
+            self.b.clear();
+        }
         self.menu = "";
+    }
+    fn open(&mut self, path: PathBuf) -> Fallible {
+        self.dismiss_popup();
         if path.extension().is_some_and(|e| {
             ["srt", "ass", "vtt", "ssa", "sub"]
                 .contains(&e.to_string_lossy().to_ascii_lowercase().as_str())
@@ -51,7 +58,7 @@ impl Video {
             return Ok(());
         }
         let old = self.menu;
-        self.menu = "";
+        self.dismiss_popup();
         if window_action(u, id, &mut self.full) {
             return Ok(());
         }
@@ -192,6 +199,11 @@ impl Video {
         let p = &self.p;
         let b = &mut self.b;
         match self.menu {
+            "quick-close" => {
+                b.clear();
+                overlay(c, self.quick_close, 11, 0, 172);
+                b.button(u, c, self.quick_close, "close", "");
+            }
             "menu" => b.menu(
                 u,
                 c,
@@ -400,6 +412,9 @@ impl App for Video {
     fn inhibit_idle(&self) -> bool {
         !self.p.paused && self.p.sample.is_some()
     }
+    fn allow_edge_resize(&self) -> bool {
+        self.menu != "quick-close"
+    }
     fn media_window(&self) -> bool {
         true
     }
@@ -419,7 +434,7 @@ impl App for Video {
                 self.volume_until = None;
                 self.pressed = None;
                 self.drag = "";
-                self.menu = "";
+                self.dismiss_popup();
                 return;
             }
             Input::Motion | Input::Button(..) | Input::Wheel(_) => self.overlay_timer.show(u),
@@ -441,7 +456,23 @@ impl App for Video {
                 self.last = None;
                 if self.full { "full" } else { "move" }
             }
-            Input::Button(273, true) => "settings",
+            Input::Button(273, true) => {
+                self.pressed = None;
+                self.last = None;
+                self.drag = "";
+                self.menu = "quick-close";
+                let (x, y) = u.cursor;
+                self.quick_close = Rect(x - 20, y - 20, 40, 40);
+                return;
+            }
+            Input::Button(272, true) if self.menu == "quick-close" => {
+                // The second click can arrive before the next frame.
+                if self.quick_close.has(u.cursor.0, u.cursor.1) {
+                    "close"
+                } else {
+                    ""
+                }
+            }
             Input::Button(272, true) => {
                 let hit = self.b.hit(u.cursor);
                 if !self.menu.is_empty()
@@ -453,7 +484,7 @@ impl App for Video {
                         .take_while(|(_, id)| *id != "noop")
                         .any(|(r, _)| r.has(u.cursor.0, u.cursor.1))
                 {
-                    self.menu = "";
+                    self.dismiss_popup();
                     return;
                 }
                 if let Some(id) = hit {
@@ -556,7 +587,7 @@ impl App for Video {
         if self.drag.is_empty() && self.pressed.is_none() {
             timeout = self.overlay_timer.tick(u, now, timeout);
             if !self.overlay_timer.visible() && !matches!(self.menu, "help" | "about") {
-                self.menu = "";
+                self.dismiss_popup();
             }
         }
         timeout
@@ -707,6 +738,7 @@ fn main() -> Fallible {
         p: Player::new()?,
         b: Controls::default(),
         menu: "",
+        quick_close: Rect(0, 0, 0, 0),
         full: false,
         overlay_timer: OverlayTimer::default(),
         drag: "",
@@ -745,6 +777,7 @@ fn panels() {
         p: Player::new().unwrap(),
         b: Controls::default(),
         menu: "",
+        quick_close: Rect(0, 0, 0, 0),
         full: false,
         overlay_timer: OverlayTimer::default(),
         drag: "",
@@ -805,6 +838,26 @@ fn panels() {
             assert_eq!(v.b.hit(r.mid()), Some(key));
         }
     }
+    u.cursor = (u.width / 2, u.height / 2 - 24);
+    v.input(&mut u, Input::Button(273, true));
+    v.input(&mut u, Input::Button(273, false));
+    let anchor = u.cursor;
+    ui::draw(&mut v, &u);
+    assert_eq!(v.quick_close.mid(), anchor);
+    assert_eq!(v.b.hit(anchor), Some("close"));
+    assert!(!u.quit);
+    u.cursor = (100, 100);
+    v.input(&mut u, Input::Motion);
+    ui::draw(&mut v, &u);
+    assert_eq!(v.b.hit(anchor), Some("close"));
+    v.input(&mut u, Input::Button(272, true));
+    assert_eq!(v.menu, "");
+    assert!(!u.quit);
+    v.input(&mut u, Input::Button(273, true));
+    ui::draw(&mut v, &u);
+    v.input(&mut u, Input::Key(1, String::new()));
+    assert!(v.allow_edge_resize());
+    assert_eq!(v.b.hit(u.cursor), None);
     v.p.ended = true;
     ui::draw(&mut v, &u);
     assert_eq!(v.b.hit((u.width / 2, u.height / 2 - 24)), Some("restart"));
@@ -866,5 +919,16 @@ fn panels() {
             assert_eq!(v.full, expected);
             assert!(matches!(u.action, Action::Fullscreen(on) if on == expected));
         }
+    }
+    for position in [(2, 30), (420, 200)] {
+        u.cursor = position;
+        v.input(&mut u, Input::Button(273, true));
+        assert!(!v.allow_edge_resize());
+        if position.0 == 2 {
+            ui::draw(&mut v, &u);
+        }
+        v.input(&mut u, Input::Button(272, true));
+        assert!(u.quit);
+        u.quit = false;
     }
 }
