@@ -1017,7 +1017,7 @@ impl Window {
             }
         }
         self.event(Input::Key(key, text));
-        if !repeat && repeats && self.interval != 0 {
+        if !repeat && repeats && !matches!(key, 28 | 96) && self.interval != 0 {
             self.repeat = Some((key, Instant::now() + Duration::from_millis(self.delay)));
         }
     }

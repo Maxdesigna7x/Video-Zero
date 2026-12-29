@@ -31,7 +31,7 @@ El binario incorpora el complemento Rust de AV1 y lo registra si GStreamer no en
 | Saltar 10 segundos | ← → |
 | Buscar | Arrastrar la barra |
 | Volumen y silencio | ↑ ↓, rueda, M |
-| Pantalla completa | Doble clic, F o F11 |
+| Pantalla completa | Doble clic, Intro (también del teclado numérico), F o F11 |
 | Velocidad | [ y ] o menú de ajustes |
 | Audio, subtítulos, repetir y rotar | Engranaje o botón derecho |
 | Ver tiempo restante | Pulsar duración |

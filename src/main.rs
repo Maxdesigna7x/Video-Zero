@@ -208,7 +208,7 @@ impl Video {
                     ("", "Volumen|↑  ↓"),
                     ("", "Silenciar|M"),
                     ("", "Velocidad|[  ]"),
-                    ("", "Pantalla completa|F11"),
+                    ("", "Pantalla completa|Intro, F, F11"),
                     ("", "Cerrar|Q"),
                     ("", "Volver|Esc"),
                 ],
@@ -440,7 +440,7 @@ impl App for Video {
             Input::Key(k, _) => match k {
                 1 if !self.menu.is_empty() => "",
                 1 if self.full => "full",
-                87 | 33 => "full",
+                28 | 96 | 87 | 33 => "full",
                 16 => "close",
                 57 | 25 | 37 => "play",
                 105 => "back",
@@ -711,4 +711,13 @@ fn panels() {
     let end = v.volume_until.unwrap();
     v.tick(&mut u, end, &mut vec![]);
     assert!(v.volume_until.is_none());
+    v.menu = "";
+    for key in [28, 96, 87, 33] {
+        for expected in [true, false] {
+            u.action = Action::None;
+            v.input(&mut u, Input::Key(key, String::new()));
+            assert_eq!(v.full, expected);
+            assert!(matches!(u.action, Action::Fullscreen(on) if on == expected));
+        }
+    }
 }
