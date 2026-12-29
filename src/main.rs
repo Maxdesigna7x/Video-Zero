@@ -32,6 +32,7 @@ struct Video {
     page: usize,
     initial_max: bool,
     maximized: bool,
+    above: bool,
 }
 impl Video {
     fn reveal(&mut self) {
@@ -77,6 +78,9 @@ impl Video {
         }
         match id {
             "menu" | "settings" | "audio" | "subs" | "help" | "about" | "volume" if old != id => {
+                if id == "menu" {
+                    self.above = preference("video-above");
+                }
                 self.menu = id;
                 self.page = 0
             }
@@ -87,6 +91,11 @@ impl Video {
             "less" => {
                 self.page = self.page.saturating_sub(1);
                 self.menu = old
+            }
+            "above" => {
+                self.above = !self.above;
+                #[cfg(not(test))]
+                remember("video-above", self.above);
             }
             "new" => new_window()?,
             "open" => {
@@ -194,6 +203,14 @@ impl Video {
                 w - 312,
                 298,
                 &[
+                    (
+                        "above",
+                        if self.above {
+                            "Siempre en primer plano|Sí"
+                        } else {
+                            "Siempre en primer plano|No"
+                        },
+                    ),
                     ("new", "Ventana nueva|Ctrl+N"),
                     ("open", "Abrir vídeo…|Ctrl+O"),
                     ("folder", "Mostrar en archivos"),
@@ -697,6 +714,7 @@ fn main() -> Fallible {
         page: 0,
         initial_max: false,
         maximized: false,
+        above: false,
     };
     app.p.looping = preference("video-loop");
     app.time_mode = preference("video-remaining") as u8;
@@ -735,6 +753,7 @@ fn panels() {
         page: 0,
         initial_max: false,
         maximized: false,
+        above: false,
     };
     let u = ui::window();
     for id in ["menu", "audio", "subs", "help", "volume", "settings"] {
@@ -788,6 +807,13 @@ fn panels() {
     assert_eq!(v.b.hit((u.width / 2, u.height / 2 - 24)), Some("restart"));
     v.p.sample = None;
     v.p.ended = false;
+    for on in [true, false] {
+        v.menu = "menu";
+        ui::draw(&mut v, &u);
+        u.cursor = v.b.0.iter().find(|(_, id)| *id == "above").unwrap().0.mid();
+        v.input(&mut u, Input::Button(272, true));
+        assert_eq!(v.above, on);
+    }
     v.p.path = PathBuf::from("no-mostrar.mp4");
     assert!(!v.description().contains("no-mostrar"));
     for (n, icon) in [(0., "muted"), (0.3, "low"), (0.5, "medium"), (0.9, "high")] {

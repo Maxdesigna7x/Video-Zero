@@ -1,0 +1,6 @@
+{
+  "uuid": "video-zero-above@randy.local",
+  "name": "Vídeo Zero · Siempre en primer plano",
+  "description": "Aplica la preferencia de primer plano solo a las ventanas de Vídeo Zero.",
+  "shell-version": ["51"]
+}

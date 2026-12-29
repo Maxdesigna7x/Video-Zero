@@ -24,6 +24,12 @@ Los controles superpuestos omiten el nombre del archivo. Al girar la rueda o pul
 
 El binario incorpora el complemento Rust de AV1 y lo registra si GStreamer no encuentra dav1ddec. Usa la biblioteca nativa dav1d. El resto de los formatos depende de los complementos instalados. Por defecto se solicita decodificación por software para evitar activar una GPU dedicada. Con `ZERO_VIDEO_HW=1` GStreamer puede elegir el decodificador de hardware. La presentación sigue siendo por memoria compartida. Para reproducir sonido se necesita una salida de audio de GStreamer.
 
+## Siempre en primer plano
+
+En GNOME 51 con Wayland, ejecuta una vez `./gnome/install.sh` con GJS instalado y vuelve a iniciar sesión. La extensión local observa la preferencia de Vídeo Zero y aplica el cambio a sus ventanas, sin sondeo continuo. Otros escritorios requieren su propia integración.
+
+En el menú ⋮, selecciona **Siempre en primer plano** para activar o desactivar la opción. El valor inicial es **No**. Se guarda en `$XDG_STATE_HOME/media-zero/video-above` o en `~/.local/state/media-zero/video-above` y se aplica también a las ventanas nuevas.
+
 ## Controles
 
 | Acción | Control |
