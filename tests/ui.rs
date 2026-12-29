@@ -44,7 +44,7 @@ fn overlays_and_corners(){
         for i in [0,width-1,width*width-1,width*(width-1)]{assert_eq!(c.p[i],0)}
         assert_eq!(c.p[width/2],0xffe0c080);
         assert!(c.p[..width*15*k as usize].iter().any(|p| (1..255).contains(&(p>>24))));
-        for name in ["play","pause","muted","low","medium","high","zoom-in","crop","back","forward","settings"]{
+        for name in ["restart","resume","details","install","retry","anyway","play","pause","muted","low","medium","high","zoom-in","crop","back","forward","settings"]{
             c.p.fill(0xff000000);
             symbol(&mut c,Rect(30,30,40,40),name);
             assert!(c.p.iter().any(|p|p&255>160),"{name} escala {k}");

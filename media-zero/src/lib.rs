@@ -52,7 +52,7 @@ pub fn launch(app: impl Media + 'static, id: &str, name: &str, size: (i32, i32))
             title: name,
             id,
             size,
-            min: (460, 390),
+            min: (288, 162),
             fixed: false,
             bench: None,
             preview,
@@ -102,6 +102,7 @@ impl Controls {
             overlay(c, r.inset(2), 9, 0xffffff, 38)
         }
         match id {
+            "restart" | "resume" | "details" | "install" | "retry" | "anyway" => symbol(c, r, id),
             "max" if u.max => symbol(c, r, "restore-window"),
             "volume" | "play" | "mute" => symbol(c, r, s),
             "full" if s == "exit-full" => symbol(c, r, s),
@@ -167,14 +168,16 @@ impl Controls {
         bottom: i32,
         rows: &[(&'static str, &str)],
     ) {
-        let h = 34.min((c.h - 64) / rows.len() as i32);
+        let h = 34.min((c.h - 20) / rows.len() as i32);
         let y = (bottom.min(c.h - 4) - h * rows.len() as i32 - 12).max(4);
-        let rect = Rect(x, y, 302, h * rows.len() as i32 + 12);
+        let width = 302.min(c.w - 8);
+        let x = x.clamp(4, c.w - width - 4);
+        let rect = Rect(x, y, width, h * rows.len() as i32 + 12);
         self.0.push((rect, "noop"));
         c.rounded(rect, 14, 0x494949);
         c.rounded(rect.inset(1), 13, PANEL);
         for (i, &(id, t)) in rows.iter().enumerate() {
-            let r = Rect(x + 6, y + 6 + i as i32 * h, 290, h);
+            let r = Rect(x + 6, y + 6 + i as i32 * h, width - 12, h);
             self.name(t);
             self.0.push((r, id));
             if id != "noop" && r.has(u.cursor.0, u.cursor.1) {
@@ -182,8 +185,13 @@ impl Controls {
             }
             let (a, b) = t.split_once('|').unwrap_or((t, ""));
             let bw = c.width(b, 16);
-            c.left(Rect(r.0 + 12, r.1, 264 - bw, h), a, 17, WHITE);
-            c.right(Rect(r.0, r.1, 278, h), b, 16, DIM)
+            c.left(
+                Rect(r.0 + 12, r.1, width - 38 - bw, h),
+                a,
+                17.min(h - 2),
+                WHITE,
+            );
+            c.right(Rect(r.0, r.1, width - 24, h), b, 16.min(h - 2), DIM)
         }
     }
 }
@@ -202,10 +210,10 @@ pub fn window_action(u: &mut Ui, id: &str, full: &mut bool) -> bool {
     true
 }
 pub fn empty(b: &mut Controls, u: &Ui, c: &mut Canvas, name: &str, msg: &str) {
-    let (x, y) = (c.w / 2, c.h / 2);
+    let (x, y) = (c.w / 2, (c.h / 2).max(109));
     c.center(Rect(18, y - 65, c.w - 36, 36), name, 226, WHITE);
     c.center(Rect(18, y - 28, c.w - 36, 30), msg, 17, TEXT);
-    let r = Rect(x - 90, y + 24, 180, 42);
+    let r = Rect(x - 90, (y + 24).min(c.h - 46), 180, 42);
     c.rounded(r, 12, 0x246ace);
     b.button(u, c, r, "open", "Abrir archivo…")
 }

@@ -18,6 +18,8 @@ cargo build --release --locked
 ./target/release/video-zero "/ruta/película.mp4"
 ```
 
+La ventana se puede reducir hasta 288 × 162. El vídeo conserva su proporción y queda centrado. La flecha circular reinicia el vídeo y el reloj permite retomar la posición guardada.
+
 Los controles superpuestos omiten el nombre del archivo. Al girar la rueda o pulsar ↑ o ↓, el altavoz cambia de estado y el porcentaje aparece arriba a la izquierda durante 1,25 segundos.
 
 El binario incorpora el complemento Rust de AV1 y lo registra si GStreamer no encuentra dav1ddec. Usa la biblioteca nativa dav1d. El resto de los formatos depende de los complementos instalados. Por defecto se solicita decodificación por software para evitar activar una GPU dedicada. Con `ZERO_VIDEO_HW=1` GStreamer puede elegir el decodificador de hardware. La presentación sigue siendo por memoria compartida. Para reproducir sonido se necesita una salida de audio de GStreamer.

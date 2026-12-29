@@ -7,6 +7,11 @@ pub fn symbol(c: &mut Canvas, rect: Rect, id: &str) {
         };
     }
     let bytes = match id {
+        "restart" | "retry" => mask!("view-refresh"),
+        "resume" => mask!("document-open-recent"),
+        "details" => mask!("edit-copy"),
+        "install" => mask!("system-software-install"),
+        "anyway" => mask!("media-playback-start"),
         "full" => mask!("view-fullscreen"),
         "exit-full" => mask!("view-restore"),
         "menu" => mask!("view-more"),
@@ -34,7 +39,7 @@ pub fn symbol(c: &mut Canvas, rect: Rect, id: &str) {
         _ => return,
     };
     let k = c.k as usize;
-    let n = if matches!(id, "play" | "pause") {
+    let n = if matches!(id, "play" | "pause" | "anyway") {
         32
     } else {
         16

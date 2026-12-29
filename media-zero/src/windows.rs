@@ -99,6 +99,12 @@ impl Sizing {
         } else {
             (u.width as f64 * u.height as f64 / (w * h)).sqrt()
         };
+        // Keep one scale for both axes, including clips smaller than the window minimum.
+        let factor = if video {
+            factor.max(u.min.0 as f64 / w).max(u.min.1 as f64 / h)
+        } else {
+            factor
+        };
         let scale = factor.min((mw - 20) as f64 / w).min((mh - 105) as f64 / h);
         let bar = if video { 0 } else { 46 };
         u.width = ((w * scale).round() as i32).clamp(u.min.0, 8192);

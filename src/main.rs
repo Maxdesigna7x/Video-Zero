@@ -5,6 +5,9 @@ use player::Player;
 const RATES: [f64; 5] = [0.5, 1., 1.25, 1.5, 2.];
 const RATE_IDS: [&str; 5] = ["half", "normal", "quarter", "fast", "double"];
 const TRACKS: [&str; 8] = ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7"];
+fn tracks_per_page(height: i32) -> usize {
+    ((height - 20) / 18 - 5).clamp(2, 8) as usize
+}
 fn stamp(t: f64) -> String {
     let t = t.max(0.) as u64;
     if t >= 3600 {
@@ -66,7 +69,10 @@ impl Video {
             return Ok(());
         }
         if let Some(i) = TRACKS.iter().position(|&x| x == id) {
-            p.track(old == "audio", (self.page * 8 + i) as i32)?;
+            p.track(
+                old == "audio",
+                (self.page * tracks_per_page(u.height) + i) as i32,
+            )?;
             return Ok(());
         }
         match id {
@@ -238,20 +244,26 @@ impl Video {
                 if names.is_empty() {
                     rows.push(("", "Sin pistas disponibles"))
                 }
+                let count = tracks_per_page(h);
+                self.page = self.page.min(names.len().saturating_sub(1) / count);
                 if self.page > 0 {
                     rows.push(("less", "Anteriores"))
                 }
-                for (i, s) in names.iter().skip(self.page * 8).take(8).enumerate() {
+                for (i, s) in names.iter().skip(self.page * count).take(count).enumerate() {
                     rows.push((TRACKS[i], s.as_str()))
                 }
-                if names.len() > (self.page + 1) * 8 {
+                if names.len() > (self.page + 1) * count {
                     rows.push(("more", "Siguientes"))
                 }
                 b.menu(u, c, w - 324, h - 100, &rows)
             }
             "settings" => {
-                let (x, y) = (w - 403, h - 352);
-                let panel = Rect(x, y, 380, 237);
+                let width = (w - 12).min(380);
+                let row = ((h - 20) / 6).min(36);
+                let height = row * 6 + 12;
+                let x = (w - width - 23).max(6);
+                let y = (h - height - 115).max(4);
+                let panel = Rect(x, y, width, height);
                 b.0.push((panel, "noop"));
                 c.rounded(panel, 16, PANEL);
                 for (i, (id, name, mark)) in [
@@ -262,29 +274,43 @@ impl Video {
                 .iter()
                 .enumerate()
                 {
-                    let r = Rect(x + 8, y + 6 + i as i32 * 36, 364, 36);
+                    let r = Rect(x + 8, y + 6 + i as i32 * row, width - 16, row);
                     b.name(&format!("{name} {mark}"));
                     b.0.push((r, id));
                     if r.has(u.cursor.0, u.cursor.1) {
                         c.rounded(r, 8, 0x404041)
                     }
-                    c.left(Rect(x + 24, r.1, 265, 36), name, 17, WHITE);
-                    c.right(Rect(x, r.1, 356, 36), mark, 117, TEXT)
+                    c.left(Rect(x + 24, r.1, width - 100, row), name, 17, WHITE);
+                    c.right(Rect(x, r.1, width - 24, row), mark, 117, TEXT)
                 }
-                for dy in [78, 114, 152] {
-                    c.rect(Rect(x + 8, y + dy, 364, 1), 0x494949)
+                for line in [2, 3, 4] {
+                    c.rect(Rect(x + 8, y + 6 + row * line, width - 16, 1), 0x494949)
                 }
-                c.left(Rect(x + 24, y + 115, 180, 36), "Rotar", 17, WHITE);
-                b.button(u, c, Rect(x + 230, y + 115, 68, 36), "left", "−90°");
-                b.button(u, c, Rect(x + 298, y + 115, 72, 36), "right", "+90°");
+                let rotation = y + 6 + 3 * row;
+                c.left(Rect(x + 24, rotation, width - 150, row), "Rotar", 17, WHITE);
+                b.button(
+                    u,
+                    c,
+                    Rect(x + width - 150, rotation, 68, row),
+                    "left",
+                    "−90°",
+                );
+                b.button(
+                    u,
+                    c,
+                    Rect(x + width - 82, rotation, 72, row),
+                    "right",
+                    "+90°",
+                );
                 c.left(
-                    Rect(x + 18, y + 154, 330, 36),
+                    Rect(x + 18, rotation + row, width - 36, row),
                     "Velocidad de reproducción",
                     217,
                     WHITE,
                 );
+                let cell = (width - 20) / 5;
                 for (i, v) in RATES.iter().enumerate() {
-                    let r = Rect(x + 10 + i as i32 * 72, y + 190, 72, 36);
+                    let r = Rect(x + 10 + i as i32 * cell, rotation + row * 2, cell, row);
                     if p.speed == *v {
                         c.rounded(r, 18, 0x454546)
                     }
@@ -292,11 +318,11 @@ impl Video {
                 }
             }
             "volume" => {
-                let r = Rect(w - 306, h - 172, 275, 52);
+                let r = Rect((w - 306).max(5), (h - 172).max(46), 275, 52);
                 b.0.push((r, "noop"));
                 c.rounded(r, 12, PANEL);
-                b.button(u, c, Rect(r.0 + 5, r.1 + 6, 62, 40), "mute", volume_icon(p));
-                let line = Rect(w - 233, h - 148, 180, 4);
+                b.button(u, c, Rect(r.0 + 5, r.1 + 6, 42, 40), "mute", volume_icon(p));
+                let line = Rect(w - 233, r.1 + 24, 180, 4);
                 slider(c, line, if p.mute { 0. } else { p.volume });
                 b.0.push((Rect(line.0 - 6, line.1 - 13, 192, 30), "level"))
             }
@@ -550,59 +576,81 @@ impl App for Video {
                 return;
             }
             shade(c);
-            let (x, y) = (w / 2, h / 2 - 24);
-            for (dx, id, label) in [
-                (-59, "back", ""),
-                (0, "play", if p.paused { "play" } else { "pause" }),
-                (59, "forward", ""),
-            ] {
-                b.button(u, c, Rect(x + dx - 25, y - 25, 50, 50), id, label)
+            let compact = h < 292 || w < 400;
+            let (x, y) = (w / 2, if compact { (h - 10) / 2 } else { h / 2 - 24 });
+            let side = if compact { 40 } else { 50 };
+            let step = if compact { 48 } else { 59 };
+            let button = |i| Rect(x + i * step - side / 2, y - side / 2, side, side);
+            b.button(u, c, button(-1), "back", "");
+            if p.ended {
+                b.button(u, c, button(0), "restart", "Empezar de nuevo");
+            } else {
+                b.button(
+                    u,
+                    c,
+                    button(0),
+                    "play",
+                    if p.paused { "play" } else { "pause" },
+                );
+                if p.resume > 0. && p.pos < 5. {
+                    for (i, id, label) in [
+                        (-2, "restart", "Empezar de nuevo".to_owned()),
+                        (2, "resume", format!("Retomar en {}", stamp(p.resume))),
+                    ] {
+                        overlay(c, button(i), side / 2, 0, 140);
+                        b.button(u, c, button(i), id, &label);
+                    }
+                }
             }
+            b.button(u, c, button(1), "forward", "");
             let volume = volume_icon(p);
-            b.button(u, c, Rect(w - 112, h - 110, 36, 36), "volume", volume);
-            b.button(u, c, Rect(w - 76, h - 110, 36, 36), "settings", "");
+            let (vx, vy) = if compact {
+                (x - 36, h - 36)
+            } else {
+                (w - 112, h - 110)
+            };
+            b.button(u, c, Rect(vx, vy, 36, 36), "volume", volume);
+            b.button(u, c, Rect(vx + 36, vy, 36, 36), "settings", "");
             if self.volume_until.is_some() {
-                let hud = Rect(18, 56, 116, 40);
+                let hud = if compact {
+                    Rect(44, 4, 92, 38)
+                } else {
+                    Rect(18, 56, 116, 40)
+                };
                 overlay(c, hud, 13, 0, 172);
-                symbol(c, Rect(24, 56, 34, 40), volume);
+                symbol(c, Rect(hud.0, hud.1, 32, hud.3), volume);
                 c.center(
-                    Rect(54, 56, 74, 40),
+                    Rect(hud.0 + 30, hud.1, hud.2 - 32, hud.3),
                     &format!("{:.0} %", if p.mute { 0. } else { p.volume * 100. }),
                     217,
                     WHITE,
                 );
             }
-            let r = Rect(34, h - 64, w - 68, 4);
+            let line = if compact { h - 50 } else { h - 64 };
+            let r = Rect(34, line, w - 68, 4);
             slider(c, r, p.pos / p.duration.max(0.001));
-            b.0.push((Rect(26, h - 74, w - 52, 24), "seek"));
-            c.left(Rect(34, h - 52, 128, 30), &stamp(p.pos), 215, WHITE);
+            b.0.push((Rect(26, line - 10, w - 52, 24), "seek"));
+            c.left(
+                if compact {
+                    Rect(10, h - 33, 94, 30)
+                } else {
+                    Rect(34, h - 52, 128, 30)
+                },
+                &stamp(p.pos),
+                215,
+                WHITE,
+            );
             let end = if self.time_mode == 0 {
                 stamp(p.duration)
             } else {
                 format!("−{}", stamp(p.duration - p.pos))
             };
-            b.button(u, c, Rect(w - 118, h - 51, 94, 30), "time", &end);
-            if p.ended || p.resume > 0. && p.pos < 5. {
-                let r = Rect(234, 56, 172, 38);
-                overlay(c, r, 12, 0, 165);
-                b.button(u, c, r, "restart", "Empezar de nuevo");
-            }
-            if p.resume > 0. && p.pos < 5. {
-                let r = Rect(
-                    24,
-                    if self.volume_until.is_some() { 104 } else { 56 },
-                    204,
-                    38,
-                );
-                overlay(c, r, 12, 0, 165);
-                b.button(
-                    u,
-                    c,
-                    r,
-                    "resume",
-                    &format!("Retomar en {}", stamp(p.resume)),
-                )
-            }
+            let time = if compact {
+                Rect(w - 104, h - 33, 94, 30)
+            } else {
+                Rect(w - 118, h - 51, 94, 30)
+            };
+            b.button(u, c, time, "time", &end);
         }
         b.header(u, c, false, "", self.full);
         if !p.error.is_empty() {
@@ -697,7 +745,49 @@ fn panels() {
         }
     }
     assert_eq!(v.b.hit((160, 240)), Some("normal"));
+    for (width, height) in [(288, 162), (320, 180), (300, 530), (600, 190)] {
+        let mut small = ui::window();
+        small.width = width;
+        small.height = height;
+        for id in ["menu", "audio", "subs", "help", "volume", "settings"] {
+            v.menu = id;
+            ui::draw(&mut v, &small);
+            for (r, key) in &v.b.0 {
+                assert!(
+                    r.0 >= 0 && r.1 >= 0 && r.0 + r.2 <= width && r.1 + r.3 <= height,
+                    "{id} {key}"
+                );
+            }
+        }
+    }
     let mut u = ui::window();
+    let info = gst_video::VideoInfo::builder(gst_video::VideoFormat::Bgra, 160, 90)
+        .build()
+        .unwrap();
+    v.p.sample = Some(
+        gst::Sample::builder()
+            .caps(&info.to_caps().unwrap())
+            .buffer(&gst::Buffer::from_slice(vec![0u8; info.size()]))
+            .build(),
+    );
+    v.menu = "";
+    v.p.resume = 75.;
+    for (width, height) in [(288, 162), (320, 180), (320, 560), (640, 292), (848, 477)] {
+        u.width = width;
+        u.height = height;
+        ui::draw(&mut v, &u);
+        for key in [
+            "resume", "restart", "play", "back", "forward", "volume", "settings", "seek", "time",
+        ] {
+            let r = v.b.0.iter().find(|(_, id)| *id == key).unwrap().0;
+            assert_eq!(v.b.hit(r.mid()), Some(key));
+        }
+    }
+    v.p.ended = true;
+    ui::draw(&mut v, &u);
+    assert_eq!(v.b.hit((u.width / 2, u.height / 2 - 24)), Some("restart"));
+    v.p.sample = None;
+    v.p.ended = false;
     v.p.path = PathBuf::from("no-mostrar.mp4");
     assert!(!v.description().contains("no-mostrar"));
     for (n, icon) in [(0., "muted"), (0.3, "low"), (0.5, "medium"), (0.9, "high")] {
