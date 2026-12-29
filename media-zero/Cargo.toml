@@ -1,0 +1,12 @@
+[package]
+name="media-zero"
+version="0.1.0"
+edition="2024"
+license="GPL-3.0-or-later"
+[dependencies]
+randy-wayland={path="../zero-engine"}
+libc="0.2"
+rfd={version="0.17",default-features=false,features=["xdg-portal"]}
+url="2"
+accesskit="0.25.2"
+accesskit_unix="0.24.2"

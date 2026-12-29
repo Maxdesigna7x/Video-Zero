@@ -1,0 +1,714 @@
+mod mpris;
+mod player;
+use media_zero::*;
+use player::Player;
+const RATES: [f64; 5] = [0.5, 1., 1.25, 1.5, 2.];
+const RATE_IDS: [&str; 5] = ["half", "normal", "quarter", "fast", "double"];
+const TRACKS: [&str; 8] = ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7"];
+fn stamp(t: f64) -> String {
+    let t = t.max(0.) as u64;
+    if t >= 3600 {
+        format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
+    } else {
+        format!("{}:{:02}", t / 60, t % 60)
+    }
+}
+struct Video {
+    remote: Option<mpris::Remote>,
+    p: Player,
+    b: Controls,
+    menu: &'static str,
+    full: bool,
+    visible: bool,
+    until: Instant,
+    drag: &'static str,
+    pressed: Option<(i32, i32)>,
+    last: Option<Instant>,
+    volume_until: Option<Instant>,
+    time_mode: u8,
+    page: usize,
+    initial_max: bool,
+    maximized: bool,
+}
+impl Video {
+    fn reveal(&mut self) {
+        self.visible = true;
+        self.until = Instant::now() + Duration::from_millis(2400)
+    }
+    fn open(&mut self, path: PathBuf) -> Fallible {
+        self.menu = "";
+        self.reveal();
+        if path.extension().is_some_and(|e| {
+            ["srt", "ass", "vtt", "ssa", "sub"]
+                .contains(&e.to_string_lossy().to_ascii_lowercase().as_str())
+        }) && !self.p.path.as_os_str().is_empty()
+        {
+            self.p.open(self.p.path.clone(), Some(path))
+        } else {
+            self.p.open(path, None)
+        }
+    }
+    fn act(&mut self, u: &mut Ui, id: &'static str) -> Fallible {
+        if id == "noop" {
+            return Ok(());
+        }
+        let old = self.menu;
+        self.menu = "";
+        if window_action(u, id, &mut self.full) {
+            return Ok(());
+        }
+        let p = &mut self.p;
+        if matches!(id, "up" | "down" | "level" | "mute") && !p.path.as_os_str().is_empty() {
+            self.volume_until = Some(Instant::now() + Duration::from_millis(1250));
+        }
+        if let Some(i) = RATE_IDS.iter().position(|&x| x == id) {
+            p.seek(p.pos, RATES[i])?;
+            return Ok(());
+        }
+        if let Some(i) = TRACKS.iter().position(|&x| x == id) {
+            p.track(old == "audio", (self.page * 8 + i) as i32)?;
+            return Ok(());
+        }
+        match id {
+            "menu" | "settings" | "audio" | "subs" | "help" | "about" | "volume" if old != id => {
+                self.menu = id;
+                self.page = 0
+            }
+            "more" => {
+                self.page += 1;
+                self.menu = old
+            }
+            "less" => {
+                self.page = self.page.saturating_sub(1);
+                self.menu = old
+            }
+            "new" => new_window()?,
+            "open" => {
+                if let Some(path) = rfd::FileDialog::new().set_title("Abrir vídeo").pick_file() {
+                    self.open(path)?
+                }
+            }
+            _ if p.path.as_os_str().is_empty() => {}
+            "no-audio" => p.silence_audio(true)?,
+            "install" => p.install()?,
+            "details" => {
+                u.action = Action::Copy(format!(
+                    "{}\n{}\n{}",
+                    p.error,
+                    p.details,
+                    p.missing.as_ref().map(|m| m.1.as_str()).unwrap_or("")
+                ))
+            }
+            "anyway" => {
+                p.error.clear();
+                p.missing = None;
+                if p.paused {
+                    p.toggle()?
+                }
+            }
+            "restart" => {
+                p.seek(0., p.speed)?;
+                if p.paused {
+                    p.toggle()?
+                }
+            }
+            "retry" => p.open(p.path.clone(), None)?,
+            "file" => {
+                if let Some(sub) = rfd::FileDialog::new()
+                    .add_filter("Subtítulos", &["srt", "vtt", "ass", "ssa", "sub"])
+                    .pick_file()
+                {
+                    p.open(p.path.clone(), Some(sub))?
+                }
+            }
+            "off" => p.track(false, -1)?,
+            "folder" => reveal(&p.path)?,
+            "shot" => {
+                if let Some(out) = rfd::FileDialog::new()
+                    .set_file_name("Fotograma.png")
+                    .add_filter("PNG", &["png"])
+                    .save_file()
+                {
+                    p.screenshot(&out)?
+                }
+            }
+            "repeat" => {
+                p.looping = !p.looping;
+                remember("video-loop", p.looping);
+                self.menu = "settings"
+            }
+            "play" => p.toggle()?,
+            "resume" => p.seek(p.resume, p.speed)?,
+            "mute" => p.toggle_mute(),
+            "up" | "down" => p.set_volume(p.volume + if id == "up" { 0.05 } else { -0.05 }),
+            "back" | "forward" => p.seek(p.pos + if id == "back" { -10. } else { 10. }, p.speed)?,
+            "slower" | "faster" => {
+                let now = RATES.iter().position(|r| *r == p.speed).unwrap_or(1);
+                let idx = if id == "faster" {
+                    (now + 1).min(RATES.len() - 1)
+                } else {
+                    now.saturating_sub(1)
+                };
+                p.seek(p.pos, RATES[idx])?
+            }
+            "left" | "right" => {
+                p.turn(if id == "right" { 1 } else { -1 });
+                if p.paused {
+                    p.seek(p.pos, p.speed)?
+                }
+            }
+            "time" => {
+                self.time_mode ^= 1;
+                remember("video-remaining", self.time_mode == 1)
+            }
+            "seek" => {
+                self.drag = id;
+                p.seek(
+                    p.duration * (u.cursor.0 - 34) as f64 / (u.width - 68) as f64,
+                    p.speed,
+                )?
+            }
+            "level" => {
+                self.menu = "volume";
+                self.drag = id;
+                p.set_volume((u.cursor.0 - (u.width - 233)) as f64 / 180.)
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn popup(&mut self, u: &Ui, c: &mut Canvas) {
+        let (w, h) = (c.w, c.h);
+        let p = &self.p;
+        let b = &mut self.b;
+        match self.menu {
+            "menu" => b.menu(
+                u,
+                c,
+                w - 312,
+                298,
+                &[
+                    ("new", "Ventana nueva|Ctrl+N"),
+                    ("open", "Abrir vídeo…|Ctrl+O"),
+                    ("folder", "Mostrar en archivos"),
+                    ("shot", "Guardar fotograma…|Ctrl+Alt+S"),
+                    ("retry", "Volver a abrir"),
+                    ("help", "Atajos del teclado|F1"),
+                    ("about", "Acerca de Vídeo Zero"),
+                ],
+            ),
+            "help" => b.menu(
+                u,
+                c,
+                w - 312,
+                330,
+                &[
+                    ("", "Reproducir / pausar|Espacio"),
+                    ("", "Saltar 10 segundos|←  →"),
+                    ("", "Volumen|↑  ↓"),
+                    ("", "Silenciar|M"),
+                    ("", "Velocidad|[  ]"),
+                    ("", "Pantalla completa|F11"),
+                    ("", "Cerrar|Q"),
+                    ("", "Volver|Esc"),
+                ],
+            ),
+            "about" => b.menu(
+                u,
+                c,
+                w - 312,
+                132,
+                &[
+                    ("", "Vídeo Zero  0.1  ·  GPLv3+"),
+                    ("", "Rust · Wayland · GStreamer"),
+                ],
+            ),
+            "audio" | "subs" => {
+                let audio = self.menu == "audio";
+                let names = p.tracks(audio);
+                let mut rows = vec![("settings", "←   Ajustes")];
+                if audio {
+                    rows.push(("no-audio", "Sin audio"))
+                } else {
+                    rows.extend([
+                        ("off", "Desactivar subtítulos"),
+                        ("file", "Elegir archivo…"),
+                    ])
+                }
+                if names.is_empty() {
+                    rows.push(("", "Sin pistas disponibles"))
+                }
+                if self.page > 0 {
+                    rows.push(("less", "Anteriores"))
+                }
+                for (i, s) in names.iter().skip(self.page * 8).take(8).enumerate() {
+                    rows.push((TRACKS[i], s.as_str()))
+                }
+                if names.len() > (self.page + 1) * 8 {
+                    rows.push(("more", "Siguientes"))
+                }
+                b.menu(u, c, w - 324, h - 100, &rows)
+            }
+            "settings" => {
+                let (x, y) = (w - 403, h - 352);
+                let panel = Rect(x, y, 380, 237);
+                b.0.push((panel, "noop"));
+                c.rounded(panel, 16, PANEL);
+                for (i, (id, name, mark)) in [
+                    ("audio", "Idioma", "→"),
+                    ("subs", "Subtítulos", "→"),
+                    ("repeat", "Repetir", if p.looping { "Sí" } else { "No" }),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let r = Rect(x + 8, y + 6 + i as i32 * 36, 364, 36);
+                    b.name(&format!("{name} {mark}"));
+                    b.0.push((r, id));
+                    if r.has(u.cursor.0, u.cursor.1) {
+                        c.rounded(r, 8, 0x404041)
+                    }
+                    c.left(Rect(x + 24, r.1, 265, 36), name, 17, WHITE);
+                    c.right(Rect(x, r.1, 356, 36), mark, 117, TEXT)
+                }
+                for dy in [78, 114, 152] {
+                    c.rect(Rect(x + 8, y + dy, 364, 1), 0x494949)
+                }
+                c.left(Rect(x + 24, y + 115, 180, 36), "Rotar", 17, WHITE);
+                b.button(u, c, Rect(x + 230, y + 115, 68, 36), "left", "−90°");
+                b.button(u, c, Rect(x + 298, y + 115, 72, 36), "right", "+90°");
+                c.left(
+                    Rect(x + 18, y + 154, 330, 36),
+                    "Velocidad de reproducción",
+                    217,
+                    WHITE,
+                );
+                for (i, v) in RATES.iter().enumerate() {
+                    let r = Rect(x + 10 + i as i32 * 72, y + 190, 72, 36);
+                    if p.speed == *v {
+                        c.rounded(r, 18, 0x454546)
+                    }
+                    b.button(u, c, r, RATE_IDS[i], &format!("{v}×"))
+                }
+            }
+            "volume" => {
+                let r = Rect(w - 306, h - 172, 275, 52);
+                b.0.push((r, "noop"));
+                c.rounded(r, 12, PANEL);
+                b.button(u, c, Rect(r.0 + 5, r.1 + 6, 62, 40), "mute", volume_icon(p));
+                let line = Rect(w - 233, h - 148, 180, 4);
+                slider(c, line, if p.mute { 0. } else { p.volume });
+                b.0.push((Rect(line.0 - 6, line.1 - 13, 192, 30), "level"))
+            }
+            _ => {}
+        }
+    }
+}
+fn volume_icon(p: &Player) -> &'static str {
+    match if p.mute {
+        0
+    } else {
+        (p.volume * 100.).round() as u32
+    } {
+        0 => "muted",
+        1..=33 => "low",
+        34..=66 => "medium",
+        _ => "high",
+    }
+}
+fn slider(c: &mut Canvas, r: Rect, t: f64) {
+    let filled = (t.clamp(0., 1.) * r.2 as f64) as i32;
+    overlay(c, r, 2, 0xffffff, 70);
+    overlay(c, Rect(r.0, r.1, filled, 4), 2, 0xffffff, 230);
+    overlay(
+        c,
+        Rect(r.0 + filled - 10, r.1 - 8, 20, 20),
+        10,
+        0xffffff,
+        245,
+    )
+}
+fn shade(c: &mut Canvas) {
+    let w = c.stride() as usize;
+    let h = c.h * c.k;
+    for (y, row) in c.p.chunks_exact_mut(w).enumerate() {
+        let v = ((74 - y as i32 / c.k).max(0) * 2).max((180 - (h - y as i32) / c.k).max(0)) as u32;
+        if v > 0 {
+            for px in row {
+                *px = mix(*px, 0, v)
+            }
+        }
+    }
+}
+impl Media for Video {
+    fn fullscreen(&self) -> bool {
+        self.full
+    }
+    fn natural(&self) -> Option<(u32, u32)> {
+        let caps = self.p.sample.as_ref()?.caps()?.structure(0)?;
+        Some((
+            caps.get::<i32>("width").ok()?.try_into().ok()?,
+            caps.get::<i32>("height").ok()?.try_into().ok()?,
+        ))
+    }
+    fn controls(&self) -> &Controls {
+        &self.b
+    }
+    fn description(&self) -> String {
+        "Vídeo Zero".to_owned()
+    }
+}
+impl App for Video {
+    fn inhibit_idle(&self) -> bool {
+        !self.p.paused && self.p.sample.is_some()
+    }
+    fn media_window(&self) -> bool {
+        true
+    }
+    fn drop_files(&mut self, u: &mut Ui, s: String) {
+        if let Some(p) = s.lines().find_map(local)
+            && let Err(e) = self.open(p)
+        {
+            self.p.error = e.to_string()
+        }
+        u.dirty()
+    }
+    fn input(&mut self, u: &mut Ui, e: Input) {
+        u.dirty();
+        self.reveal();
+        let id = match e {
+            Input::Button(_, false) => {
+                self.pressed = None;
+                self.drag = "";
+                return;
+            }
+            Input::Motion if !self.drag.is_empty() => self.drag,
+            Input::Motion
+                if self
+                    .pressed
+                    .is_some_and(|(x, y)| (x - u.cursor.0).abs() + (y - u.cursor.1).abs() > 10) =>
+            {
+                self.pressed = None;
+                self.last = None;
+                if self.full { "full" } else { "move" }
+            }
+            Input::Button(273, true) => "settings",
+            Input::Button(272, true) => {
+                let hit = self.b.hit(u.cursor);
+                if !self.menu.is_empty()
+                    && !self
+                        .b
+                        .0
+                        .iter()
+                        .rev()
+                        .take_while(|(_, id)| *id != "noop")
+                        .any(|(r, _)| r.has(u.cursor.0, u.cursor.1))
+                {
+                    self.menu = "";
+                    return;
+                }
+                if let Some(id) = hit {
+                    id
+                } else if self
+                    .last
+                    .take()
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(320))
+                {
+                    "full"
+                } else {
+                    self.pressed = Some(u.cursor);
+                    self.last = Some(Instant::now());
+                    return;
+                }
+            }
+            Input::Wheel(d) => {
+                if d < 0 {
+                    "up"
+                } else {
+                    "down"
+                }
+            }
+            Input::Key(k, _) if u.ctrl() => match k {
+                49 => "new",
+                16 => "close",
+                53 => "help",
+                24 => "open",
+                31 if u.alt() => "shot",
+                17 => "close",
+                _ => return,
+            },
+            Input::Key(k, _) => match k {
+                1 if !self.menu.is_empty() => "",
+                1 if self.full => "full",
+                87 | 33 => "full",
+                16 => "close",
+                57 | 25 | 37 => "play",
+                105 => "back",
+                106 => "forward",
+                103 => "up",
+                108 => "down",
+                50 => "mute",
+                26 => "slower",
+                27 => "faster",
+                68 => "menu",
+                59 => "help",
+                _ => return,
+            },
+            _ => return,
+        };
+        if let Err(e) = self.act(u, id) {
+            self.p.error = e.to_string()
+        }
+    }
+    fn tick(&mut self, u: &mut Ui, now: Instant, fds: &mut Vec<libc::pollfd>) -> Instant {
+        if self.initial_max {
+            self.initial_max = false;
+            u.action = Action::Max;
+        }
+        if u.max != self.maximized && !self.full {
+            self.maximized = u.max;
+            remember("video-max", u.max)
+        }
+        if let Some(remote) = &self.remote
+            && let Err(e) = remote.poll(fds, &mut self.p, u, &mut self.full)
+        {
+            self.p.error = e.to_string();
+            u.dirty()
+        }
+        match self.p.poll(fds) {
+            Ok(true) => u.dirty(),
+            Err(e) => {
+                self.p.error = e.to_string();
+                u.dirty()
+            }
+            _ => {}
+        }
+        let mut timeout = now + Duration::from_secs(3600);
+        if let Some(last) = self.last {
+            timeout = last + Duration::from_millis(320);
+            if now >= timeout {
+                self.last = None;
+                if !self.p.path.as_os_str().is_empty()
+                    && let Err(e) = self.p.toggle()
+                {
+                    self.p.error = e.to_string()
+                }
+                u.dirty();
+            }
+        }
+        if let Some(end) = self.volume_until {
+            if end <= now {
+                self.volume_until = None;
+                u.dirty()
+            } else {
+                timeout = timeout.min(end)
+            }
+        }
+        if self.visible
+            && !self.p.paused
+            && self.menu.is_empty()
+            && self.drag.is_empty()
+            && !self.b.hit(u.cursor).is_some_and(|id| id != "move")
+        {
+            if now < self.until {
+                return self.until.min(timeout);
+            }
+            self.visible = false;
+            u.dirty()
+        }
+        timeout
+    }
+    fn draw(&mut self, u: &Ui, c: &mut Canvas, _: usize, _: bool) {
+        let (w, h) = (c.w, c.h);
+        let p = &self.p;
+        let b = &mut self.b;
+        b.clear();
+        c.rect(Rect(0, 0, w, h), 0x09090b);
+        if p.sample.is_none() {
+            empty(
+                b,
+                u,
+                c,
+                if p.error.is_empty() {
+                    "Vídeo Zero"
+                } else {
+                    "No se pudo reproducir"
+                },
+                if !p.error.is_empty() {
+                    "Comprueba el formato y los códecs"
+                } else if p.path.as_os_str().is_empty() {
+                    "Abre un vídeo o arrástralo aquí"
+                } else {
+                    "Preparando vídeo…"
+                },
+            )
+        } else {
+            if let Err(e) = p.paint(c) {
+                c.center(Rect(10, 80, w - 20, 40), &e.to_string(), 17, WHITE)
+            }
+            if !self.visible && !p.paused && p.error.is_empty() {
+                return;
+            }
+            shade(c);
+            let (x, y) = (w / 2, h / 2 - 24);
+            for (dx, id, label) in [
+                (-59, "back", ""),
+                (0, "play", if p.paused { "play" } else { "pause" }),
+                (59, "forward", ""),
+            ] {
+                b.button(u, c, Rect(x + dx - 25, y - 25, 50, 50), id, label)
+            }
+            let volume = volume_icon(p);
+            b.button(u, c, Rect(w - 112, h - 110, 36, 36), "volume", volume);
+            b.button(u, c, Rect(w - 76, h - 110, 36, 36), "settings", "");
+            if self.volume_until.is_some() {
+                let hud = Rect(18, 56, 116, 40);
+                overlay(c, hud, 13, 0, 172);
+                symbol(c, Rect(24, 56, 34, 40), volume);
+                c.center(
+                    Rect(54, 56, 74, 40),
+                    &format!("{:.0} %", if p.mute { 0. } else { p.volume * 100. }),
+                    217,
+                    WHITE,
+                );
+            }
+            let r = Rect(34, h - 64, w - 68, 4);
+            slider(c, r, p.pos / p.duration.max(0.001));
+            b.0.push((Rect(26, h - 74, w - 52, 24), "seek"));
+            c.left(Rect(34, h - 52, 128, 30), &stamp(p.pos), 215, WHITE);
+            let end = if self.time_mode == 0 {
+                stamp(p.duration)
+            } else {
+                format!("−{}", stamp(p.duration - p.pos))
+            };
+            b.button(u, c, Rect(w - 118, h - 51, 94, 30), "time", &end);
+            if p.ended || p.resume > 0. && p.pos < 5. {
+                let r = Rect(234, 56, 172, 38);
+                overlay(c, r, 12, 0, 165);
+                b.button(u, c, r, "restart", "Empezar de nuevo");
+            }
+            if p.resume > 0. && p.pos < 5. {
+                let r = Rect(
+                    24,
+                    if self.volume_until.is_some() { 104 } else { 56 },
+                    204,
+                    38,
+                );
+                overlay(c, r, 12, 0, 165);
+                b.button(
+                    u,
+                    c,
+                    r,
+                    "resume",
+                    &format!("Retomar en {}", stamp(p.resume)),
+                )
+            }
+        }
+        b.header(u, c, false, "", self.full);
+        if !p.error.is_empty() {
+            c.rounded(Rect(12, 54, w - 24, 40), 10, 0x763c35);
+            c.center(Rect(20, 54, w - 40, 40), &p.error, 16, WHITE);
+            let mut choices = vec![("retry", "Reintentar"), ("details", "Copiar detalles")];
+            if p.missing.is_some() {
+                choices.push((
+                    "install",
+                    if p.installing {
+                        "Instalando…"
+                    } else {
+                        "Instalar códec"
+                    },
+                ));
+                if p.sample.is_some() {
+                    choices.push(("anyway", "Continuar"))
+                }
+            }
+            let bw = (w - 24) / choices.len() as i32;
+            for (i, (id, t)) in choices.iter().enumerate() {
+                let r = Rect(12 + bw * i as i32, 98, bw - 3, 36);
+                c.rounded(r, 8, PANEL);
+                b.button(u, c, r, id, t)
+            }
+        }
+        self.popup(u, c)
+    }
+}
+fn main() -> Fallible {
+    let mut app = Video {
+        remote: mpris::Remote::new().ok(),
+        p: Player::new()?,
+        b: Controls::default(),
+        menu: "",
+        full: false,
+        visible: true,
+        until: Instant::now(),
+        drag: "",
+        pressed: None,
+        last: None,
+        volume_until: None,
+        time_mode: 0,
+        page: 0,
+        initial_max: false,
+        maximized: false,
+    };
+    app.p.looping = preference("video-loop");
+    app.time_mode = preference("video-remaining") as u8;
+    app.initial_max = preference("video-max");
+    if let Some(path) = args().into_iter().next()
+        && let Err(e) = app.open(path)
+    {
+        app.p.error = e.to_string()
+    }
+    launch(app, "org.zero.Video", "Vídeo Zero", (848, 477))
+}
+#[test]
+fn timestamps() {
+    assert_eq!(stamp(64.2), "1:04");
+    assert_eq!(stamp(3600.), "1:00:00")
+}
+
+#[cfg(test)]
+#[path = "../tests/ui.rs"]
+mod ui;
+#[test]
+fn panels() {
+    let mut v = Video {
+        remote: None,
+        p: Player::new().unwrap(),
+        b: Controls::default(),
+        menu: "",
+        full: false,
+        visible: true,
+        until: Instant::now(),
+        drag: "",
+        pressed: None,
+        last: None,
+        volume_until: None,
+        time_mode: 0,
+        page: 0,
+        initial_max: false,
+        maximized: false,
+    };
+    let u = ui::window();
+    for id in ["menu", "audio", "subs", "help", "volume", "settings"] {
+        v.menu = id;
+        ui::draw(&mut v, &u);
+        for (r, _) in &v.b.0 {
+            assert!(r.0 >= 0 && r.1 >= 0 && r.0 + r.2 <= u.width && r.1 + r.3 <= u.height)
+        }
+    }
+    assert_eq!(v.b.hit((160, 240)), Some("normal"));
+    let mut u = ui::window();
+    v.p.path = PathBuf::from("no-mostrar.mp4");
+    assert!(!v.description().contains("no-mostrar"));
+    for (n, icon) in [(0., "muted"), (0.3, "low"), (0.5, "medium"), (0.9, "high")] {
+        v.p.set_volume(n);
+        assert_eq!(volume_icon(&v.p), icon)
+    }
+    v.input(&mut u, Input::Wheel(1));
+    assert_eq!((v.p.volume * 100.).round(), 85.);
+    v.input(&mut u, Input::Key(103, String::new()));
+    assert_eq!((v.p.volume * 100.).round(), 90.);
+    let end = v.volume_until.unwrap();
+    v.tick(&mut u, end, &mut vec![]);
+    assert!(v.volume_until.is_none());
+}
