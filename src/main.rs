@@ -157,7 +157,10 @@ impl Video {
             "play" => p.toggle()?,
             "resume" => p.seek(p.resume, p.speed)?,
             "mute" => p.toggle_mute(),
-            "up" | "down" => p.set_volume(p.volume + if id == "up" { 0.05 } else { -0.05 }),
+            "up" | "down" => {
+                let level = if p.mute { 0. } else { p.volume };
+                p.set_volume(level + if id == "up" { 0.05 } else { -0.05 });
+            }
             "back" | "forward" => p.seek(p.pos + if id == "back" { -10. } else { 10. }, p.speed)?,
             "slower" | "faster" => {
                 let now = RATES.iter().position(|r| *r == p.speed).unwrap_or(1);
@@ -774,7 +777,7 @@ mod ui;
 fn panels() {
     let mut v = Video {
         remote: None,
-        p: Player::new().unwrap(),
+        p: Player::with_volume_file(None).unwrap(),
         b: Controls::default(),
         menu: "",
         quick_close: Rect(0, 0, 0, 0),
@@ -908,6 +911,22 @@ fn panels() {
     assert_eq!((v.p.volume * 100.).round(), 85.);
     v.input(&mut u, Input::Key(103, String::new()));
     assert_eq!((v.p.volume * 100.).round(), 90.);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("video-zero/volume");
+    v.p = Player::with_volume_file(Some(file.clone())).unwrap();
+    v.p.set_volume(0.35);
+    v.p = Player::with_volume_file(Some(file.clone())).unwrap();
+    v.p.path = PathBuf::from("otro.mp4");
+    v.input(&mut u, Input::Wheel(-1));
+    assert_eq!((v.p.volume * 100.).round(), 40.);
+    v.input(&mut u, Input::Wheel(1));
+    assert_eq!((v.p.volume * 100.).round(), 35.);
+    v.p.toggle_mute();
+    v.input(&mut u, Input::Wheel(-1));
+    assert_eq!(v.p.volume, 0.05);
+    assert!(!v.p.mute);
+    v.input(&mut u, Input::Wheel(1));
+    assert_eq!(Player::with_volume_file(Some(file)).unwrap().volume, 0.);
     let end = v.volume_until.unwrap();
     v.tick(&mut u, end, &mut vec![]);
     assert!(v.volume_until.is_none());

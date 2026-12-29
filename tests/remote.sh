@@ -39,3 +39,14 @@ echo "$position"
 remote org.mpris.MediaPlayer2.Quit
 wait "$pid"
 trap - EXIT
+
+# A fresh process opening a different file should inherit the last level.
+cp "$HOME/zero.mp4" "$HOME/next.mp4"
+target/release/video-zero "$HOME/next.mp4" &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true' EXIT
+sleep 1.4
+remote org.freedesktop.DBus.Properties.Get org.mpris.MediaPlayer2.Player Volume | grep -F '<0.5>'
+remote org.mpris.MediaPlayer2.Quit
+wait "$pid"
+trap - EXIT

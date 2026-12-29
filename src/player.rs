@@ -25,14 +25,17 @@ unsafe extern "C" {
 fn uri(p: &Path) -> Fallible<String> {
     Ok(Url::from_file_path(p).map_err(|_| "Ruta inválida")?.into())
 }
-fn history(p: &Path) -> Option<PathBuf> {
+fn state_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/state")))?;
+    Some(base.join("video-zero"))
+}
+fn history(p: &Path) -> Option<PathBuf> {
     let mut hash = DefaultHasher::new();
     p.hash(&mut hash);
     p.metadata().ok()?.len().hash(&mut hash);
-    Some(base.join("video-zero").join(format!("{:x}", hash.finish())))
+    Some(state_dir()?.join(format!("{:x}", hash.finish())))
 }
 enum Event {
     Error(String, String),
@@ -58,6 +61,7 @@ pub struct Player {
     pub path: PathBuf,
     pub paused: bool,
     pub ended: bool,
+    volume_file: Option<PathBuf>,
     pub volume: f64,
     pub mute: bool,
     pub looping: bool,
@@ -72,6 +76,9 @@ pub struct Player {
 }
 impl Player {
     pub fn new() -> Fallible<Self> {
+        Self::with_volume_file(state_dir().map(|d| d.join("volume")))
+    }
+    pub fn with_volume_file(volume_file: Option<PathBuf>) -> Fallible<Self> {
         gst::init()?;
         static AV1: std::sync::Once = std::sync::Once::new();
         AV1.call_once(|| {
@@ -158,6 +165,12 @@ impl Player {
             .build();
         pipeline.set_property("video-sink", &sink);
         pipeline.set_property("video-filter", &rotate);
+        let volume = volume_file
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| (0.0..=1.0).contains(v))
+            .unwrap_or(1.);
         Ok(Self {
             switch_until: None,
             missing: None,
@@ -175,7 +188,8 @@ impl Player {
             path: PathBuf::new(),
             paused: true,
             ended: false,
-            volume: 1.,
+            volume_file,
+            volume,
             mute: false,
             looping: false,
             speed: 1.,
@@ -230,6 +244,8 @@ impl Player {
         self.pipeline
             .set_property("suburi", sub.as_deref().map(uri).transpose()?);
         self.subs = true;
+        self.pipeline.set_property("volume", self.volume.powi(3));
+        self.pipeline.set_property("mute", self.mute);
         self.silence_audio(false)?;
         self.pipeline.set_state(if self.paused {
             State::Paused
@@ -393,8 +409,22 @@ impl Player {
     pub fn set_volume(&mut self, v: f64) {
         self.volume = v.clamp(0., 1.);
         self.mute = false;
+        self.pipeline.set_property("volume", self.volume.powi(3));
         self.pipeline.set_property("mute", false);
-        self.pipeline.set_property("volume", self.volume.powi(3))
+        if let Some(path) = &self.volume_file
+            && let Err(e) = self.save_volume(path)
+        {
+            eprintln!("No se pudo guardar el volumen: {e}");
+        }
+    }
+    fn save_volume(&self, path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
+        let dir = path.parent().unwrap();
+        std::fs::create_dir_all(dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        write!(file, "{}", self.volume)?;
+        file.persist(path)?;
+        Ok(())
     }
     pub fn toggle_mute(&mut self) {
         self.mute = !self.mute;
@@ -663,7 +693,9 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let mut p = Player::new().unwrap();
+        let volume_file = dir.join("volume");
+        std::fs::write(&volume_file, "0.35").unwrap();
+        let mut p = Player::with_volume_file(Some(volume_file)).unwrap();
         let audio = gst::ElementFactory::make("fakesink")
             .property("sync", true)
             .build()
@@ -673,6 +705,7 @@ mod tests {
         until(&mut p, |p| {
             p.sample.is_some() && p.pos > 0.15 && p.duration > 2.9
         });
+        assert!((p.pipeline.property::<f64>("volume") - 0.35_f64.powi(3)).abs() < 1e-6);
         assert_eq!(p.tracks(true).len(), 2);
         assert_eq!(p.tracks(false).len(), 1);
         p.track(true, 1).unwrap();
@@ -771,7 +804,7 @@ mod codecs {
                 _ => {}
             }
             assert!(ff.arg(&file).status().unwrap().success(), "{video}");
-            let mut p = Player::new().unwrap();
+            let mut p = Player::with_volume_file(None).unwrap();
             let audio_count = Arc::new(AtomicUsize::new(0));
             let count = audio_count.clone();
             let sink = gst_app::AppSink::builder()
