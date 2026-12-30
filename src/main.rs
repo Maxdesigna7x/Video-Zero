@@ -633,7 +633,7 @@ impl App for Video {
                 let hud = if compact {
                     Rect(44, 4, 92, 38)
                 } else {
-                    Rect(18, 56, 116, 40)
+                    Rect(44, 3, 116, 40)
                 };
                 overlay(c, hud, 13, 0, 172);
                 symbol(c, Rect(hud.0, hud.1, 32, hud.3), volume);
