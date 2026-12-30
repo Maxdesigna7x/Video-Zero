@@ -635,7 +635,6 @@ impl App for Video {
                 } else {
                     Rect(44, 3, 116, 40)
                 };
-                overlay(c, hud, 13, 0, 172);
                 symbol(c, Rect(hud.0, hud.1, 32, hud.3), volume);
                 c.center(
                     Rect(hud.0 + 30, hud.1, hud.2 - 32, hud.3),
