@@ -11,12 +11,16 @@ use zbus::{
     zvariant::{ObjectPath, OwnedValue, Str},
 };
 const ROOT: &str = "/org/mpris/MediaPlayer2";
+const ROOT_IFACE: &str = "org.mpris.MediaPlayer2";
 const IFACE: &str = "org.mpris.MediaPlayer2.Player";
+
 pub enum Request {
     Toggle,
     Play,
     Pause,
     Stop,
+    Next,
+    Previous,
     Quit,
     Raise,
     Fullscreen(bool),
@@ -27,21 +31,42 @@ pub enum Request {
     Loop(bool),
     Open(PathBuf),
 }
-#[derive(Default)]
+
 struct Status {
     path: PathBuf,
     playing: bool,
     ended: bool,
+    stopped: bool,
     volume: f64,
     pos: i64,
     duration: i64,
     rate: f64,
     repeat: bool,
     full: bool,
+    can_next: bool,
+    can_prev: bool,
+}
+impl Default for Status {
+    fn default() -> Self {
+        Self {
+            path: PathBuf::new(),
+            playing: false,
+            ended: false,
+            stopped: true,
+            volume: 1.0,
+            pos: 0,
+            duration: 0,
+            rate: 1.0,
+            repeat: false,
+            full: false,
+            can_next: false,
+            can_prev: false,
+        }
+    }
 }
 impl Status {
     fn playback(&self) -> &'static str {
-        if self.path.as_os_str().is_empty() || self.ended {
+        if self.path.as_os_str().is_empty() || self.ended || self.stopped {
             "Stopped"
         } else if self.playing {
             "Playing"
@@ -64,6 +89,7 @@ impl Status {
         ])
     }
 }
+
 #[derive(Clone)]
 struct Endpoint {
     state: Arc<Mutex<Status>>,
@@ -76,6 +102,7 @@ impl Endpoint {
         let _ = self.wake.send(&[1]);
     }
 }
+
 struct Root(Endpoint);
 #[zbus::interface(name = "org.mpris.MediaPlayer2")]
 impl Root {
@@ -85,6 +112,10 @@ impl Root {
     #[zbus(property)]
     fn desktop_entry(&self) -> &str {
         "org.zero.Video"
+    }
+    #[zbus(property)]
+    fn can_set_fullscreen(&self) -> bool {
+        true
     }
     #[zbus(property)]
     fn fullscreen(&self) -> bool {
@@ -120,13 +151,18 @@ impl Root {
     }
     #[zbus(property)]
     fn supported_mime_types(&self) -> Vec<&str> {
-        vec!["video/mp4", "video/webm", "video/x-matroska"]
+        vec!["video/mp4", "video/webm", "video/x-matroska", "video/quicktime"]
     }
 }
+
 #[zbus::interface(name = "org.mpris.MediaPlayer2.Player")]
 impl Endpoint {
-    fn next(&self) {}
-    fn previous(&self) {}
+    fn next(&self) {
+        self.send(Request::Next)
+    }
+    fn previous(&self) {
+        self.send(Request::Previous)
+    }
     #[zbus(property)]
     fn shuffle(&self) -> bool {
         false
@@ -154,7 +190,11 @@ impl Endpoint {
         self.send(Request::Seek(offset as f64 / 1e6))
     }
     fn set_position(&self, track: ObjectPath<'_>, position: i64) {
-        if track.as_str() == "/org/mpris/MediaPlayer2/track/current" {
+        let dur = self.state.lock().unwrap().duration;
+        if track.as_str() == "/org/mpris/MediaPlayer2/track/current"
+            && position >= 0
+            && (dur <= 0 || position <= dur)
+        {
             self.send(Request::Position(position as f64 / 1e6))
         }
     }
@@ -187,7 +227,7 @@ impl Endpoint {
     }
     #[zbus(property)]
     fn set_rate(&mut self, v: f64) {
-        if v.is_finite() {
+        if v.is_finite() && v > 0.0 {
             self.send(Request::Rate(v.clamp(0.25, 3.)))
         }
     }
@@ -233,19 +273,27 @@ impl Endpoint {
     }
     #[zbus(property)]
     fn can_go_next(&self) -> bool {
-        false
+        self.state.lock().unwrap().can_next
     }
     #[zbus(property)]
     fn can_go_previous(&self) -> bool {
-        false
+        self.state.lock().unwrap().can_prev
     }
 }
+
+pub enum PlaylistNav {
+    None,
+    Next,
+    Previous,
+}
+
 pub struct Remote {
     conn: Connection,
     state: Arc<Mutex<Status>>,
     wake: UnixDatagram,
     rx: mpsc::Receiver<Request>,
 }
+
 impl Remote {
     pub fn new() -> Fallible<Self> {
         let (wake, s) = UnixDatagram::pair()?;
@@ -273,19 +321,35 @@ impl Remote {
             rx,
         })
     }
+
+    pub fn spawn(notify: UnixDatagram) -> mpsc::Receiver<Self> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok(remote) = Self::new() {
+                let _ = tx.send(remote);
+                let _ = notify.send(&[1]);
+            }
+        });
+        rx
+    }
+
     pub fn poll(
         &self,
         fds: &mut Vec<libc::pollfd>,
         p: &mut Player,
         u: &mut Ui,
         full: &mut bool,
-    ) -> Fallible {
+        can_prev: bool,
+        can_next: bool,
+    ) -> Fallible<PlaylistNav> {
         fds.push(libc::pollfd {
             fd: self.wake.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         });
-        while self.wake.recv(&mut [0]).is_ok() {}
+        let mut drained = [0u8; 64];
+        while self.wake.recv(&mut drained).is_ok() {}
+        let mut nav = PlaylistNav::None;
         use Request::*;
         for req in self.rx.try_iter() {
             u.dirty();
@@ -302,16 +366,13 @@ impl Remote {
                     p.looping = b;
                     remember("video-loop", b)
                 }
+                Next if can_next => nav = PlaylistNav::Next,
+                Previous if can_prev => nav = PlaylistNav::Previous,
                 _ if p.path.as_os_str().is_empty() => {}
                 Play if p.paused => p.toggle()?,
                 Pause if !p.paused => p.toggle()?,
                 Toggle => p.toggle()?,
-                Stop => {
-                    if !p.paused {
-                        p.toggle()?
-                    }
-                    p.seek(0., p.speed)?
-                }
+                Stop => p.stop()?,
                 Seek(d) => p.seek(p.pos + d, p.speed)?,
                 Position(v) => p.seek(v, p.speed)?,
                 Rate(v) => p.seek(p.pos, v)?,
@@ -324,26 +385,34 @@ impl Remote {
                 .emit_signal(None::<&str>, ROOT, IFACE, "Seeked", &(pos,));
         }
         let mut s = self.state.lock().unwrap();
+        let full_changed = s.full != *full;
         s.full = *full;
         s.pos = (p.pos * 1e6) as i64;
         let duration = (p.duration * 1e6) as i64;
         let volume = if p.mute { 0. } else { p.volume };
-        if s.playing == p.paused
+        let player_changed = s.playing == p.paused
             || s.ended != p.ended
+            || s.stopped != p.stopped
             || s.path != p.path
             || s.duration != duration
-            || s.volume != volume
-            || s.rate != p.speed
+            || (s.volume - volume).abs() > 1e-6
+            || (s.rate - p.speed).abs() > 1e-6
             || s.repeat != p.looping
-        {
+            || s.can_next != can_next
+            || s.can_prev != can_prev;
+        let changed_player = if player_changed {
             s.playing = !p.paused;
             s.ended = p.ended;
+            s.stopped = p.stopped;
             s.path.clone_from(&p.path);
             s.duration = duration;
             s.volume = volume;
             s.rate = p.speed;
             s.repeat = p.looping;
-            let changed = HashMap::<&str, OwnedValue>::from([
+            s.can_next = can_next;
+            s.can_prev = can_prev;
+            let has_media = !s.path.as_os_str().is_empty();
+            Some(HashMap::<&str, OwnedValue>::from([
                 ("PlaybackStatus", Str::from(s.playback()).into()),
                 ("Metadata", s.metadata().into()),
                 ("Volume", volume.into()),
@@ -352,8 +421,28 @@ impl Remote {
                     "LoopStatus",
                     Str::from(if s.repeat { "Track" } else { "None" }).into(),
                 ),
-            ]);
-            drop(s);
+                ("CanPlay", has_media.into()),
+                ("CanPause", has_media.into()),
+                ("CanSeek", has_media.into()),
+                ("CanGoNext", can_next.into()),
+                ("CanGoPrevious", can_prev.into()),
+            ]))
+        } else {
+            None
+        };
+        drop(s);
+
+        if full_changed {
+            let root_changed = HashMap::<&str, OwnedValue>::from([("Fullscreen", (*full).into())]);
+            let _ = self.conn.emit_signal(
+                None::<&str>,
+                ROOT,
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+                &(ROOT_IFACE, root_changed, Vec::<&str>::new()),
+            );
+        }
+        if let Some(changed) = changed_player {
             let _ = self.conn.emit_signal(
                 None::<&str>,
                 ROOT,
@@ -362,6 +451,6 @@ impl Remote {
                 &(IFACE, changed, Vec::<&str>::new()),
             );
         }
-        Ok(())
+        Ok(nav)
     }
 }

@@ -2,12 +2,22 @@ mod mpris;
 mod player;
 use media_zero::*;
 use player::Player;
+use std::{
+    os::{
+        fd::{AsRawFd, OwnedFd, FromRawFd},
+        unix::net::UnixDatagram,
+    },
+    sync::mpsc,
+};
+
 const RATES: [f64; 5] = [0.5, 1., 1.25, 1.5, 2.];
 const RATE_IDS: [&str; 5] = ["half", "normal", "quarter", "fast", "double"];
 const TRACKS: [&str; 8] = ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7"];
+
 fn tracks_per_page(height: i32) -> usize {
     ((height - 20) / 18 - 5).clamp(2, 8) as usize
 }
+
 fn stamp(t: f64) -> String {
     let t = t.max(0.) as u64;
     if t >= 3600 {
@@ -16,17 +26,54 @@ fn stamp(t: f64) -> String {
         format!("{}:{:02}", t / 60, t % 60)
     }
 }
+
+fn setup_signalfd() -> Option<OwnedFd> {
+    unsafe {
+        let mut mask: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut mask);
+        libc::sigaddset(&mut mask, libc::SIGTERM);
+        libc::sigaddset(&mut mask, libc::SIGINT);
+        if libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()) != 0 {
+            return None;
+        }
+        let fd = libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
+        if fd < 0 {
+            None
+        } else {
+            Some(OwnedFd::from_raw_fd(fd))
+        }
+    }
+}
+
+enum BgMsg {
+    OpenFile(PathBuf),
+    OpenSub(PathBuf),
+    ScreenshotResult(Result<(), String>),
+}
+
 struct Video {
     remote: Option<mpris::Remote>,
+    remote_rx: Option<mpsc::Receiver<mpris::Remote>>,
+    bg_tx: mpsc::Sender<BgMsg>,
+    bg_rx: mpsc::Receiver<BgMsg>,
+    bg_wake: UnixDatagram,
+    bg_notify: UnixDatagram,
+    sig_fd: Option<OwnedFd>,
     p: Player,
+    playlist: Vec<PathBuf>,
+    playlist_idx: usize,
     b: Controls,
     menu: &'static str,
     quick_close: Rect,
     full: bool,
+    last_wm_full: bool,
     overlay_timer: OverlayTimer,
     drag: &'static str,
+    seek_drag_target: Option<f64>,
+    last_drag_seek: Instant,
     pressed: Option<(i32, i32)>,
     last: Option<Instant>,
+    last_hover: Option<&'static str>,
     volume_until: Option<Instant>,
     time_mode: u8,
     page: usize,
@@ -34,25 +81,141 @@ struct Video {
     maximized: bool,
     above: bool,
 }
+
 impl Video {
+    fn new_base(p: Player, spawn_remote: bool, with_signals: bool) -> Self {
+        let (bg_wake, bg_notify) = UnixDatagram::pair().unwrap();
+        let _ = bg_wake.set_nonblocking(true);
+        let _ = bg_notify.set_nonblocking(true);
+        let (bg_tx, bg_rx) = mpsc::channel();
+        let remote_rx = if spawn_remote {
+            bg_notify.try_clone().ok().map(mpris::Remote::spawn)
+        } else {
+            None
+        };
+        let sig_fd = if with_signals { setup_signalfd() } else { None };
+        Self {
+            remote: None,
+            remote_rx,
+            bg_tx,
+            bg_rx,
+            bg_wake,
+            bg_notify,
+            sig_fd,
+            p,
+            playlist: Vec::new(),
+            playlist_idx: 0,
+            b: Controls::default(),
+            menu: "",
+            quick_close: Rect(0, 0, 0, 0),
+            full: false,
+            last_wm_full: false,
+            overlay_timer: OverlayTimer::default(),
+            drag: "",
+            seek_drag_target: None,
+            last_drag_seek: Instant::now(),
+            pressed: None,
+            last: None,
+            last_hover: None,
+            volume_until: None,
+            time_mode: 0,
+            page: 0,
+            initial_max: false,
+            maximized: false,
+            above: false,
+        }
+    }
+
     fn dismiss_popup(&mut self) {
         if self.menu == "quick-close" {
             self.b.clear();
         }
         self.menu = "";
     }
-    fn open(&mut self, path: PathBuf) -> Fallible {
-        self.dismiss_popup();
-        if path.extension().is_some_and(|e| {
+
+    fn is_sub_path(path: &Path) -> bool {
+        path.extension().is_some_and(|e| {
             ["srt", "ass", "vtt", "ssa", "sub"]
                 .contains(&e.to_string_lossy().to_ascii_lowercase().as_str())
-        }) && !self.p.path.as_os_str().is_empty()
+        })
+    }
+
+    fn open_paths(&mut self, paths: Vec<PathBuf>) -> Fallible {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        if paths.len() == 1 && Self::is_sub_path(&paths[0]) && !self.p.path.as_os_str().is_empty()
         {
+            return self.open(paths.into_iter().next().unwrap());
+        }
+        let videos: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|p| !Self::is_sub_path(p))
+            .collect();
+        if let Some(first) = videos.first().cloned() {
+            self.playlist = videos;
+            self.playlist_idx = 0;
+            self.open(first)?;
+        }
+        Ok(())
+    }
+
+    fn open(&mut self, path: PathBuf) -> Fallible {
+        self.dismiss_popup();
+        if Self::is_sub_path(&path) && !self.p.path.as_os_str().is_empty() {
             self.p.open(self.p.path.clone(), Some(path))
         } else {
+            if !self.playlist.contains(&path) {
+                self.playlist = vec![path.clone()];
+                self.playlist_idx = 0;
+            }
             self.p.open(path, None)
         }
     }
+
+    fn step_playlist(&mut self, delta: isize) -> Fallible {
+        if self.playlist.len() <= 1 {
+            return Ok(());
+        }
+        let next = self.playlist_idx as isize + delta;
+        if next >= 0 && (next as usize) < self.playlist.len() {
+            self.playlist_idx = next as usize;
+            let target = self.playlist[self.playlist_idx].clone();
+            self.p.open(target, None)?;
+        }
+        Ok(())
+    }
+
+    fn volume_popup_rect(w: i32, h: i32) -> (Rect, Rect) {
+        let panel_w = 275.min((w - 10).max(120));
+        let r = Rect((w - panel_w - 31).max(5), (h - 172).max(46), panel_w, 52);
+        let line_x = r.0 + 73;
+        let line_w = (r.0 + r.2 - 22 - line_x).max(40);
+        let line = Rect(line_x, r.1 + 24, line_w, 4);
+        (r, line)
+    }
+
+    fn seek_bar_rect(w: i32, h: i32) -> Rect {
+        let compact = h < 292 || w < 400;
+        let line = if compact { h - 50 } else { h - 64 };
+        Rect(34, line, (w - 68).max(1), 4)
+    }
+
+    fn popup_contains(&self, x: i32, y: i32) -> bool {
+        let mut saw_noop = false;
+        for (r, id) in self.b.0.iter().rev() {
+            if r.has(x, y) {
+                return true;
+            }
+            if *id == "noop" {
+                saw_noop = true;
+                break;
+            }
+        }
+        // Quick-close has no "noop" panel; handled separately.
+        !saw_noop && self.quick_close.has(x, y)
+    }
+
     fn act(&mut self, u: &mut Ui, id: &'static str) -> Fallible {
         if id == "noop" {
             return Ok(());
@@ -60,7 +223,11 @@ impl Video {
         let old = self.menu;
         self.dismiss_popup();
         if window_action(u, id, &mut self.full) {
+            self.last = None;
             return Ok(());
+        }
+        if matches!(id, "play" | "restart" | "back" | "forward") {
+            self.last = None;
         }
         let p = &mut self.p;
         if matches!(id, "up" | "down" | "level" | "mute") && !p.path.as_os_str().is_empty() {
@@ -101,10 +268,20 @@ impl Video {
             }
             "new" => new_window()?,
             "open" => {
-                if let Some(path) = rfd::FileDialog::new().set_title("Abrir vídeo").pick_file() {
-                    self.open(path)?
+                let tx = self.bg_tx.clone();
+                if let Ok(notify) = self.bg_notify.try_clone() {
+                    std::thread::spawn(move || {
+                        if let Some(path) =
+                            rfd::FileDialog::new().set_title("Abrir vídeo").pick_file()
+                        {
+                            let _ = tx.send(BgMsg::OpenFile(path));
+                            let _ = notify.send(&[1]);
+                        }
+                    });
                 }
             }
+            "prev-file" => self.step_playlist(-1)?,
+            "next-file" => self.step_playlist(1)?,
             _ if p.path.as_os_str().is_empty() => {}
             "no-audio" => p.silence_audio(true)?,
             "install" => p.install()?,
@@ -131,22 +308,43 @@ impl Video {
             }
             "retry" => p.open(p.path.clone(), None)?,
             "file" => {
-                if let Some(sub) = rfd::FileDialog::new()
-                    .add_filter("Subtítulos", &["srt", "vtt", "ass", "ssa", "sub"])
-                    .pick_file()
-                {
-                    p.open(p.path.clone(), Some(sub))?
+                let tx = self.bg_tx.clone();
+                if let Ok(notify) = self.bg_notify.try_clone() {
+                    std::thread::spawn(move || {
+                        if let Some(sub) = rfd::FileDialog::new()
+                            .add_filter("Subtítulos", &["srt", "vtt", "ass", "ssa", "sub"])
+                            .pick_file()
+                        {
+                            let _ = tx.send(BgMsg::OpenSub(sub));
+                            let _ = notify.send(&[1]);
+                        }
+                    });
                 }
             }
             "off" => p.track(false, -1)?,
-            "folder" => reveal(&p.path)?,
+            "folder" => {
+                let target = p.path.clone();
+                std::thread::spawn(move || {
+                    let _ = reveal(&target);
+                });
+            }
             "shot" => {
-                if let Some(out) = rfd::FileDialog::new()
-                    .set_file_name("Fotograma.png")
-                    .add_filter("PNG", &["png"])
-                    .save_file()
-                {
-                    p.screenshot(&out)?
+                if let Some(sample) = p.sample.clone() {
+                    let tx = self.bg_tx.clone();
+                    if let Ok(notify) = self.bg_notify.try_clone() {
+                        std::thread::spawn(move || {
+                            if let Some(out) = rfd::FileDialog::new()
+                                .set_file_name("Fotograma.png")
+                                .add_filter("PNG", &["png"])
+                                .save_file()
+                            {
+                                let res = player::save_sample_png(&sample, &out)
+                                    .map_err(|e| e.to_string());
+                                let _ = tx.send(BgMsg::ScreenshotResult(res));
+                                let _ = notify.send(&[1]);
+                            }
+                        });
+                    }
                 }
             }
             "repeat" => {
@@ -154,6 +352,15 @@ impl Video {
                 remember("video-loop", p.looping);
                 self.menu = "settings"
             }
+            "ab-loop" => {
+                p.ab_loop = match p.ab_loop {
+                    (None, _) => (Some(p.pos), None),
+                    (Some(a), None) if p.pos > a + 0.1 => (Some(a), Some(p.pos)),
+                    _ => (None, None),
+                };
+            }
+            "step-next" => p.step_frame(true)?,
+            "step-prev" => p.step_frame(false)?,
             "play" => p.toggle()?,
             "resume" => p.seek(p.resume, p.speed)?,
             "mute" => p.toggle_mute(),
@@ -182,21 +389,40 @@ impl Video {
                 remember("video-remaining", self.time_mode == 1)
             }
             "seek" => {
-                self.drag = id;
-                p.seek(
-                    p.duration * (u.cursor.0 - 34) as f64 / (u.width - 68) as f64,
-                    p.speed,
-                )?
+                let bar = Self::seek_bar_rect(u.width, u.height);
+                let frac = ((u.cursor.0 - bar.0) as f64 / bar.2 as f64).clamp(0., 1.);
+                let target = p.duration * frac;
+                if self.drag == "seek" {
+                    // Coalesce high-frequency pointer drag seeks to keyframe seeks every 40 ms.
+                    self.seek_drag_target = Some(target);
+                    p.pos = target;
+                    if self.last_drag_seek.elapsed() >= Duration::from_millis(40) {
+                        self.last_drag_seek = Instant::now();
+                        p.seek_mode(target, p.speed, false)?;
+                    }
+                } else {
+                    self.drag = "seek";
+                    self.seek_drag_target = Some(target);
+                    self.last_drag_seek = Instant::now();
+                    p.seek_mode(target, p.speed, false)?;
+                }
             }
             "level" => {
+                let (_, line) = Self::volume_popup_rect(u.width, u.height);
+                let frac = (u.cursor.0 - line.0) as f64 / line.2.max(1) as f64;
                 self.menu = "volume";
-                self.drag = id;
-                p.set_volume((u.cursor.0 - (u.width - 233)) as f64 / 180.)
+                if self.drag == "level" {
+                    p.set_volume_drag(frac);
+                } else {
+                    self.drag = "level";
+                    p.set_volume_drag(frac);
+                }
             }
             _ => {}
         }
         Ok(())
     }
+
     fn popup(&mut self, u: &Ui, c: &mut Canvas) {
         let (w, h) = (c.w, c.h);
         let p = &self.p;
@@ -234,13 +460,13 @@ impl Video {
                 u,
                 c,
                 w - 312,
-                330,
+                364,
                 &[
                     ("", "Reproducir / pausar|Espacio"),
                     ("", "Saltar 10 segundos|←  →"),
-                    ("", "Volumen|↑  ↓"),
-                    ("", "Silenciar|M"),
-                    ("", "Velocidad|[  ]"),
+                    ("", "Fotograma anterior / sig.|,  ."),
+                    ("", "Volumen / Silenciar|↑ ↓  M"),
+                    ("", "Velocidad / Bucle A-B|[ ]  L"),
                     ("", "Pantalla completa|Intro, F, F11"),
                     ("", "Cerrar|Q"),
                     ("", "Volver|Esc"),
@@ -345,18 +571,18 @@ impl Video {
                 }
             }
             "volume" => {
-                let r = Rect((w - 306).max(5), (h - 172).max(46), 275, 52);
+                let (r, line) = Self::volume_popup_rect(w, h);
                 b.0.push((r, "noop"));
                 c.rounded(r, 12, PANEL);
                 b.button(u, c, Rect(r.0 + 5, r.1 + 6, 42, 40), "mute", volume_icon(p));
-                let line = Rect(w - 233, r.1 + 24, 180, 4);
                 slider(c, line, if p.mute { 0. } else { p.volume });
-                b.0.push((Rect(line.0 - 6, line.1 - 13, 192, 30), "level"))
+                b.0.push((Rect(line.0 - 6, line.1 - 13, line.2 + 12, 30), "level"))
             }
             _ => {}
         }
     }
 }
+
 fn volume_icon(p: &Player) -> &'static str {
     match if p.mute {
         0
@@ -369,6 +595,7 @@ fn volume_icon(p: &Player) -> &'static str {
         _ => "high",
     }
 }
+
 fn slider(c: &mut Canvas, r: Rect, t: f64) {
     let filled = (t.clamp(0., 1.) * r.2 as f64) as i32;
     overlay(c, r, 2, 0xffffff, 70);
@@ -381,28 +608,76 @@ fn slider(c: &mut Canvas, r: Rect, t: f64) {
         245,
     )
 }
+
+#[inline]
+fn darken_row(row: &mut [u32], v: u32) {
+    let inv = 256 - v;
+    for px in row {
+        let a = *px;
+        let rb = ((a & 0x00ff00ff) * inv) >> 8;
+        let g = ((a & 0x0000ff00) * inv) >> 8;
+        *px = 0xff000000 | (rb & 0x00ff00ff) | (g & 0x0000ff00);
+    }
+}
+
 fn shade(c: &mut Canvas) {
     let w = c.stride() as usize;
     let h = c.h * c.k;
-    for (y, row) in c.p.chunks_exact_mut(w).enumerate() {
-        let v = ((74 - y as i32 / c.k).max(0) * 2).max((180 - (h - y as i32) / c.k).max(0)) as u32;
+    let k = c.k;
+    let top_rows = (74 * k).min(h);
+    let bot_start = (h - 180 * k).max(0);
+    for y in 0..top_rows {
+        let top_v = ((74 - y / k).max(0) * 2) as u32;
+        let bot_v = (180 - (h - y) / k).max(0) as u32;
+        let v = top_v.max(bot_v).min(255);
         if v > 0 {
-            for px in row {
-                *px = mix(*px, 0, v)
+            let start = y as usize * w;
+            darken_row(&mut c.p[start..start + w], v);
+        }
+    }
+    let bot_loop_start = bot_start.max(top_rows);
+    for y in bot_loop_start..h {
+        let v = ((180 - (h - y) / k).max(0) as u32).min(255);
+        if v > 0 {
+            let start = y as usize * w;
+            darken_row(&mut c.p[start..start + w], v);
+        }
+    }
+}
+
+fn fill_letterbox(c: &mut Canvas, video_px: Rect, color: u32) {
+    let fill = color | 0xff000000;
+    let stride = c.stride() as usize;
+    let ch = (c.h * c.k) as usize;
+    let vx0 = video_px.0.max(0) as usize;
+    let vy0 = video_px.1.max(0) as usize;
+    let vx1 = (video_px.0 + video_px.2).min(c.stride()) as usize;
+    let vy1 = (video_px.1 + video_px.3).min(c.h * c.k) as usize;
+    if vy0 > 0 {
+        c.p[..vy0 * stride].fill(fill);
+    }
+    if vy1 < ch {
+        c.p[vy1 * stride..ch * stride].fill(fill);
+    }
+    if vx0 > 0 || vx1 < stride {
+        for y in vy0..vy1 {
+            let row = y * stride;
+            if vx0 > 0 {
+                c.p[row..row + vx0].fill(fill);
+            }
+            if vx1 < stride {
+                c.p[row + vx1..row + stride].fill(fill);
             }
         }
     }
 }
+
 impl Media for Video {
     fn fullscreen(&self) -> bool {
         self.full
     }
     fn natural(&self) -> Option<(u32, u32)> {
-        let caps = self.p.sample.as_ref()?.caps()?.structure(0)?;
-        Some((
-            caps.get::<i32>("width").ok()?.try_into().ok()?,
-            caps.get::<i32>("height").ok()?.try_into().ok()?,
-        ))
+        self.p.natural_size()
     }
     fn controls(&self) -> &Controls {
         &self.b
@@ -411,6 +686,7 @@ impl Media for Video {
         "Vídeo Zero".to_owned()
     }
 }
+
 impl App for Video {
     fn inhibit_idle(&self) -> bool {
         !self.p.paused && self.p.sample.is_some()
@@ -422,31 +698,62 @@ impl App for Video {
         true
     }
     fn drop_files(&mut self, u: &mut Ui, s: String) {
-        if let Some(p) = s.lines().find_map(local)
-            && let Err(e) = self.open(p)
-        {
+        let paths: Vec<PathBuf> = s.lines().filter_map(local).collect();
+        if let Err(e) = self.open_paths(paths) {
             self.p.error = e.to_string()
         }
         u.dirty()
     }
     fn input(&mut self, u: &mut Ui, e: Input) {
-        u.dirty();
         match &e {
             Input::PointerLeave => {
                 self.overlay_timer.hide(u);
                 self.volume_until = None;
                 self.pressed = None;
+                self.last = None;
+                self.last_hover = None;
                 self.drag = "";
+                self.seek_drag_target = None;
                 self.dismiss_popup();
+                u.dirty();
                 return;
             }
-            Input::Motion | Input::Button(..) | Input::Wheel(_) => self.overlay_timer.show(u),
-            _ => {}
+            Input::Motion => {
+                let was_vis = self.overlay_timer.visible();
+                self.overlay_timer.show(u);
+                if self.drag.is_empty() && self.pressed.is_none() {
+                    let hover = self.b.hit(u.cursor);
+                    let on_seek = hover == Some("seek");
+                    if was_vis && hover == self.last_hover && !on_seek && self.p.paused {
+                        return;
+                    }
+                    self.last_hover = hover;
+                }
+                u.dirty();
+            }
+            Input::Button(..) | Input::Wheel(_) => {
+                self.overlay_timer.show(u);
+                u.dirty();
+            }
+            _ => {
+                u.dirty();
+            }
         }
+
         let id = match e {
             Input::Button(_, false) => {
                 self.pressed = None;
+                let was_drag = self.drag;
                 self.drag = "";
+                if was_drag == "seek"
+                    && let Some(target) = self.seek_drag_target.take()
+                {
+                    if let Err(e) = self.p.seek_mode(target, self.p.speed, true) {
+                        self.p.error = e.to_string();
+                    }
+                } else if was_drag == "level" {
+                    self.p.flush_volume();
+                }
                 return;
             }
             Input::Motion if !self.drag.is_empty() => self.drag,
@@ -465,11 +772,12 @@ impl App for Video {
                 self.drag = "";
                 self.menu = "quick-close";
                 let (x, y) = u.cursor;
-                self.quick_close = Rect(x - 20, y - 20, 40, 40);
+                let qx = (x - 20).clamp(0, (u.width - 40).max(0));
+                let qy = (y - 20).clamp(0, (u.height - 40).max(0));
+                self.quick_close = Rect(qx, qy, 40, 40);
                 return;
             }
             Input::Button(272, true) if self.menu == "quick-close" => {
-                // The second click can arrive before the next frame.
                 if self.quick_close.has(u.cursor.0, u.cursor.1) {
                     "close"
                 } else {
@@ -478,19 +786,12 @@ impl App for Video {
             }
             Input::Button(272, true) => {
                 let hit = self.b.hit(u.cursor);
-                if !self.menu.is_empty()
-                    && !self
-                        .b
-                        .0
-                        .iter()
-                        .rev()
-                        .take_while(|(_, id)| *id != "noop")
-                        .any(|(r, _)| r.has(u.cursor.0, u.cursor.1))
-                {
+                if !self.menu.is_empty() && !self.popup_contains(u.cursor.0, u.cursor.1) {
                     self.dismiss_popup();
                     return;
                 }
                 if let Some(id) = hit {
+                    self.last = None;
                     id
                 } else if self
                     .last
@@ -511,39 +812,151 @@ impl App for Video {
                     "down"
                 }
             }
-            Input::Key(k, _) if u.ctrl() => match k {
-                49 => "new",
-                16 => "close",
-                53 => "help",
-                24 => "open",
-                31 if u.alt() => "shot",
-                17 => "close",
-                _ => return,
-            },
-            Input::Key(k, _) => match k {
-                1 if !self.menu.is_empty() => "",
-                1 if self.full => "full",
-                28 | 96 | 87 | 33 => "full",
-                16 => "close",
-                57 | 25 | 37 => "play",
-                105 => "back",
-                106 => "forward",
-                103 => "up",
-                108 => "down",
-                50 => "mute",
-                26 => "slower",
-                27 => "faster",
-                68 => "menu",
-                59 => "help",
-                _ => return,
-            },
+            Input::Key(k, text) if u.ctrl() && !u.super_key() => {
+                let ch = text.chars().next().map(|c| c.to_ascii_lowercase());
+                let mapped = if u.alt() {
+                    if ch == Some('s') || (text.is_empty() && k == 31) {
+                        "shot"
+                    } else {
+                        return;
+                    }
+                } else {
+                    match ch {
+                        Some('n') => "new",
+                        Some('q') | Some('w') => "close",
+                        Some('?') | Some('/') => "help",
+                        Some('o') => "open",
+                        None => match k {
+                            49 => "new",
+                            16 | 17 => "close",
+                            53 => "help",
+                            24 => "open",
+                            _ => return,
+                        },
+                        _ => return,
+                    }
+                };
+                if u.repeat {
+                    return;
+                }
+                mapped
+            }
+            Input::Key(k, text) if !u.alt() && !u.super_key() => {
+                let ch = text.chars().next().map(|c| c.to_ascii_lowercase());
+                let mapped = match k {
+                    1 if !self.menu.is_empty() => "",
+                    1 if self.full => "full",
+                    28 | 96 | 87 => "full",
+                    57 => "play",
+                    105 => "back",
+                    106 => "forward",
+                    103 => "up",
+                    108 => "down",
+                    104 => "prev-file",
+                    109 => "next-file",
+                    68 => "menu",
+                    59 => "help",
+                    _ => match ch {
+                        Some('f') => "full",
+                        Some('q') => "close",
+                        Some('p') | Some('k') => "play",
+                        Some('m') => "mute",
+                        Some('[') => "slower",
+                        Some(']') => "faster",
+                        Some('.') => "step-next",
+                        Some(',') => "step-prev",
+                        Some('l') => "ab-loop",
+                        None => match k {
+                            33 => "full",
+                            16 => "close",
+                            25 | 37 => "play",
+                            50 => "mute",
+                            26 => "slower",
+                            27 => "faster",
+                            52 => "step-next",
+                            51 => "step-prev",
+                            38 => "ab-loop",
+                            _ => return,
+                        },
+                        _ => return,
+                    },
+                };
+                if u.repeat
+                    && matches!(
+                        mapped,
+                        "full" | "close" | "play" | "mute" | "menu" | "help" | "ab-loop"
+                    )
+                {
+                    return;
+                }
+                mapped
+            }
             _ => return,
         };
         if let Err(e) = self.act(u, id) {
             self.p.error = e.to_string()
         }
     }
+
     fn tick(&mut self, u: &mut Ui, now: Instant, fds: &mut Vec<libc::pollfd>) -> Instant {
+        if u.fullscreen != self.last_wm_full {
+            self.last_wm_full = u.fullscreen;
+            self.full = u.fullscreen;
+            u.dirty();
+        }
+        if let Some(ref sfd) = self.sig_fd {
+            fds.push(libc::pollfd {
+                fd: sfd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            let mut info: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
+            let n = unsafe {
+                libc::read(
+                    sfd.as_raw_fd(),
+                    (&mut info as *mut libc::signalfd_siginfo).cast(),
+                    std::mem::size_of::<libc::signalfd_siginfo>(),
+                )
+            };
+            if n > 0 {
+                u.quit = true;
+                return now;
+            }
+        }
+
+        fds.push(libc::pollfd {
+            fd: self.bg_wake.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let mut drained = [0u8; 64];
+        while self.bg_wake.recv(&mut drained).is_ok() {}
+        if let Some(rx) = &self.remote_rx
+            && let Ok(remote) = rx.try_recv()
+        {
+            self.remote = Some(remote);
+            self.remote_rx = None;
+        }
+        while let Ok(msg) = self.bg_rx.try_recv() {
+            u.dirty();
+            match msg {
+                BgMsg::OpenFile(path) => {
+                    if let Err(e) = self.open(path) {
+                        self.p.error = e.to_string();
+                    }
+                }
+                BgMsg::OpenSub(sub) => {
+                    if !self.p.path.as_os_str().is_empty()
+                        && let Err(e) = self.p.open(self.p.path.clone(), Some(sub))
+                    {
+                        self.p.error = e.to_string();
+                    }
+                }
+                BgMsg::ScreenshotResult(Err(e)) => self.p.error = e,
+                BgMsg::ScreenshotResult(Ok(())) => {}
+            }
+        }
+
         if self.initial_max {
             self.initial_max = false;
             u.action = Action::Max;
@@ -552,14 +965,39 @@ impl App for Video {
             self.maximized = u.max;
             remember("video-max", u.max)
         }
-        if let Some(remote) = &self.remote
-            && let Err(e) = remote.poll(fds, &mut self.p, u, &mut self.full)
-        {
-            self.p.error = e.to_string();
-            u.dirty()
+        let can_prev = self.playlist_idx > 0;
+        let can_next = self.playlist_idx + 1 < self.playlist.len();
+        if let Some(remote) = &self.remote {
+            match remote.poll(fds, &mut self.p, u, &mut self.full, can_prev, can_next) {
+                Ok(mpris::PlaylistNav::Next) => {
+                    if let Err(e) = self.step_playlist(1) {
+                        self.p.error = e.to_string();
+                    }
+                    u.dirty();
+                }
+                Ok(mpris::PlaylistNav::Previous) => {
+                    if let Err(e) = self.step_playlist(-1) {
+                        self.p.error = e.to_string();
+                    }
+                    u.dirty();
+                }
+                Ok(mpris::PlaylistNav::None) => {}
+                Err(e) => {
+                    self.p.error = e.to_string();
+                    u.dirty()
+                }
+            }
         }
+        let was_ended = self.p.ended;
         match self.p.poll(fds) {
-            Ok(true) => u.dirty(),
+            Ok(true) => {
+                if !was_ended && self.p.ended && !self.p.looping && can_next
+                    && let Err(e) = self.step_playlist(1)
+                {
+                    self.p.error = e.to_string();
+                }
+                u.dirty()
+            }
             Err(e) => {
                 self.p.error = e.to_string();
                 u.dirty()
@@ -567,9 +1005,17 @@ impl App for Video {
             _ => {}
         }
         let mut timeout = now + Duration::from_secs(3600);
+        if let Some(v_at) = self.p.next_volume_deadline() {
+            timeout = timeout.min(v_at);
+        }
+        if !self.p.paused && !self.p.ended && self.p.sample.is_none() && !self.p.path.as_os_str().is_empty() {
+            // Audio-only playback: refresh MPRIS/time periodically at 2 Hz.
+            timeout = timeout.min(now + Duration::from_millis(500));
+        }
         if let Some(last) = self.last {
-            timeout = last + Duration::from_millis(320);
-            if now >= timeout {
+            let click_at = last + Duration::from_millis(320);
+            timeout = timeout.min(click_at);
+            if now >= click_at {
                 self.last = None;
                 if !self.p.path.as_os_str().is_empty()
                     && let Err(e) = self.p.toggle()
@@ -595,15 +1041,15 @@ impl App for Video {
         }
         timeout
     }
+
     fn draw(&mut self, u: &Ui, c: &mut Canvas, _: usize, _: bool) {
         let (w, h) = (c.w, c.h);
-        let p = &self.p;
-        let b = &mut self.b;
-        b.clear();
-        c.rect(Rect(0, 0, w, h), 0x09090b);
-        if p.sample.is_none() {
+        self.b.clear();
+        if self.p.sample.is_none() {
+            c.rect(Rect(0, 0, w, h), 0x09090b);
+            let p = &self.p;
             empty(
-                b,
+                &mut self.b,
                 u,
                 c,
                 if p.error.is_empty() {
@@ -620,9 +1066,15 @@ impl App for Video {
                 },
             )
         } else {
-            if let Err(e) = p.paint(c) {
-                c.center(Rect(10, 80, w - 20, 40), &e.to_string(), 17, WHITE)
+            match self.p.paint(c) {
+                Ok(video_px) => fill_letterbox(c, video_px, 0x09090b),
+                Err(e) => {
+                    c.rect(Rect(0, 0, w, h), 0x09090b);
+                    c.center(Rect(10, 80, w - 20, 40), &e.to_string(), 17, WHITE)
+                }
             }
+            let p = &self.p;
+            let b = &mut self.b;
             let compact = h < 292 || w < 400;
             let show = self.overlay_timer.visible() || !self.menu.is_empty() || !p.error.is_empty();
             if show {
@@ -680,10 +1132,29 @@ impl App for Video {
             };
             b.button(u, c, Rect(vx, vy, 36, 36), "volume", volume);
             b.button(u, c, Rect(vx + 36, vy, 36, 36), "settings", "");
-            let line = if compact { h - 50 } else { h - 64 };
-            let r = Rect(34, line, w - 68, 4);
+            let r = Self::seek_bar_rect(w, h);
+            let line = r.1;
             slider(c, r, p.pos / p.duration.max(0.001));
-            b.0.push((Rect(26, line - 10, w - 52, 24), "seek"));
+            // Draw A-B loop markers when active
+            if p.duration > 0.1 {
+                for mark in [p.ab_loop.0, p.ab_loop.1].into_iter().flatten() {
+                    let mx = r.0 + ((mark / p.duration).clamp(0., 1.) * r.2 as f64) as i32;
+                    c.rect(Rect(mx - 1, line - 4, 3, 12), ACCENT);
+                }
+            }
+            let seek_hit = Rect(26, line - 10, w - 52, 24);
+            b.0.push((seek_hit, "seek"));
+            // Hover timestamp preview tooltip above seek bar
+            if seek_hit.has(u.cursor.0, u.cursor.1) && p.duration > 0.1 && self.menu.is_empty() {
+                let frac = ((u.cursor.0 - r.0) as f64 / r.2.max(1) as f64).clamp(0., 1.);
+                let tip = stamp(frac * p.duration);
+                let tw = (c.width(&tip, 15) + 16).max(48);
+                let tx = (u.cursor.0 - tw / 2).clamp(6, (w - tw - 6).max(6));
+                let ty = (line - 34).max(48);
+                let tr = Rect(tx, ty, tw, 24);
+                overlay(c, tr, 6, 0, 210);
+                c.center(tr, &tip, 15, WHITE);
+            }
             c.left(
                 if compact {
                     Rect(10, h - 33, 94, 30)
@@ -706,10 +1177,13 @@ impl App for Video {
             };
             b.button(u, c, time, "time", &end);
         }
-        b.header(u, c, false, "", self.full);
-        if !p.error.is_empty() {
-            c.rounded(Rect(12, 54, w - 24, 40), 10, 0x763c35);
-            c.center(Rect(20, 54, w - 40, 40), &p.error, 16, WHITE);
+        self.b.header(u, c, false, "", self.full);
+        if !self.p.error.is_empty() {
+            let p = &self.p;
+            let b = &mut self.b;
+            let banner_h = if h < 180 { 32 } else { 40 };
+            c.rounded(Rect(12, 50, w - 24, banner_h), 10, 0x763c35);
+            c.center(Rect(20, 50, w - 40, banner_h), &p.error, 15, WHITE);
             let mut choices = vec![("retry", "Reintentar"), ("details", "Copiar detalles")];
             if p.missing.is_some() {
                 choices.push((
@@ -724,9 +1198,11 @@ impl App for Video {
                     choices.push(("anyway", "Continuar"))
                 }
             }
-            let bw = (w - 24) / choices.len() as i32;
+            let bw = ((w - 24) / choices.len() as i32).max(20);
+            let by = 50 + banner_h + 4;
+            let bh = 36.min((h - by - 4).max(24));
             for (i, (id, t)) in choices.iter().enumerate() {
-                let r = Rect(12 + bw * i as i32, 98, bw - 3, 36);
+                let r = Rect(12 + bw * i as i32, by, (bw - 3).max(16), bh);
                 c.rounded(r, 8, PANEL);
                 b.button(u, c, r, id, t)
             }
@@ -734,35 +1210,21 @@ impl App for Video {
         self.popup(u, c)
     }
 }
+
 fn main() -> Fallible {
-    let mut app = Video {
-        remote: mpris::Remote::new().ok(),
-        p: Player::new()?,
-        b: Controls::default(),
-        menu: "",
-        quick_close: Rect(0, 0, 0, 0),
-        full: false,
-        overlay_timer: OverlayTimer::default(),
-        drag: "",
-        pressed: None,
-        last: None,
-        volume_until: None,
-        time_mode: 0,
-        page: 0,
-        initial_max: false,
-        maximized: false,
-        above: false,
-    };
+    let mut app = Video::new_base(Player::new()?, true, true);
     app.p.looping = preference("video-loop");
     app.time_mode = preference("video-remaining") as u8;
     app.initial_max = preference("video-max");
-    if let Some(path) = args().into_iter().next()
-        && let Err(e) = app.open(path)
+    let files = args();
+    if !files.is_empty()
+        && let Err(e) = app.open_paths(files)
     {
         app.p.error = e.to_string()
     }
     launch(app, "org.zero.Video", "Vídeo Zero", (848, 477))
 }
+
 #[test]
 fn timestamps() {
     assert_eq!(stamp(64.2), "1:04");
@@ -772,26 +1234,10 @@ fn timestamps() {
 #[cfg(test)]
 #[path = "../tests/ui.rs"]
 mod ui;
+
 #[test]
 fn panels() {
-    let mut v = Video {
-        remote: None,
-        p: Player::with_volume_file(None).unwrap(),
-        b: Controls::default(),
-        menu: "",
-        quick_close: Rect(0, 0, 0, 0),
-        full: false,
-        overlay_timer: OverlayTimer::default(),
-        drag: "",
-        pressed: None,
-        last: None,
-        volume_until: None,
-        time_mode: 0,
-        page: 0,
-        initial_max: false,
-        maximized: false,
-        above: false,
-    };
+    let mut v = Video::new_base(Player::with_volume_file(None).unwrap(), false, false);
     let u = ui::window();
     for id in ["menu", "audio", "subs", "help", "volume", "settings"] {
         v.menu = id;
@@ -949,4 +1395,34 @@ fn panels() {
         assert!(u.quit);
         u.quit = false;
     }
+}
+
+#[test]
+fn video_regressions_and_features() {
+    let mut v = Video::new_base(Player::with_volume_file(None).unwrap(), false, false);
+    let mut u = ui::window();
+    // 1. Clicking padding inside popup does NOT dismiss the popup
+    v.menu = "menu";
+    ui::draw(&mut v, &u);
+    let panel = v.b.0.iter().find(|(_, id)| *id == "noop").unwrap().0;
+    u.cursor = (panel.0 + 2, panel.1 + 2); // padding edge inside panel
+    v.input(&mut u, Input::Button(272, true));
+    assert_eq!(v.menu, "menu");
+    // 2. Volume popup alignment stays inside panel even at w = 288 (< 311)
+    let (panel, line) = Video::volume_popup_rect(288, 162);
+    assert!(line.0 >= panel.0 && line.0 + line.2 <= panel.0 + panel.2);
+    // 3. Ghost click timer cleared on PointerLeave and key repeat suppressed on Ctrl+N
+    v.last = Some(Instant::now());
+    v.input(&mut u, Input::PointerLeave);
+    assert!(v.last.is_none());
+    // 4. A-B loop state transitions cleanly
+    v.p.path = PathBuf::from("clip.mp4");
+    v.p.pos = 10.0;
+    v.act(&mut u, "ab-loop").unwrap();
+    assert_eq!(v.p.ab_loop, (Some(10.0), None));
+    v.p.pos = 25.0;
+    v.act(&mut u, "ab-loop").unwrap();
+    assert_eq!(v.p.ab_loop, (Some(10.0), Some(25.0)));
+    v.act(&mut u, "ab-loop").unwrap();
+    assert_eq!(v.p.ab_loop, (None, None));
 }

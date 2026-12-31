@@ -25,6 +25,7 @@ impl Windows {
             .create(&dir)
             .ok()?;
         let path = dir.join(std::process::id().to_string());
+        let _ = fs::remove_file(&path);
         let socket = UnixDatagram::bind(&path).ok()?;
         socket.set_nonblocking(true).ok()?;
         Some(Self { socket, path })
@@ -36,7 +37,14 @@ impl Windows {
         for peer in peers.flatten() {
             let path = peer.path();
             if path != self.path && peer.file_name().to_string_lossy().parse::<u32>().is_ok() {
-                let _ = self.socket.send_to(b"quit", path);
+                if let Err(e) = self.socket.send_to(b"quit", &path)
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                    )
+                {
+                    let _ = fs::remove_file(&path);
+                }
             }
         }
     }

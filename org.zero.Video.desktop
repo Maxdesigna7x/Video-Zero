@@ -2,7 +2,7 @@
 Name=Vídeo Zero
 Comment=Reproducir vídeos
 Type=Application
-Exec=video-zero %f
+Exec=video-zero %U
 Icon=org.zero.Video
 Terminal=false
 Categories=AudioVideo;Video;Player;

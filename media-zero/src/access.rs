@@ -155,6 +155,22 @@ impl<M: Media> App for Accessible<M> {
     fn media_window(&self) -> bool {
         true
     }
+    fn opaque_region(&self, u: &Ui) -> Option<Rect> {
+        if u.max || u.fullscreen || self.app.fullscreen() {
+            Some(Rect(0, 0, u.width, u.height))
+        } else {
+            self.app.opaque_region(u)
+        }
+    }
+    fn damage(&self, u: &Ui) -> Option<Rect> {
+        self.app.damage(u)
+    }
+    fn smooth_scroll(&mut self, u: &mut Ui, dy: f64) -> bool {
+        self.app.smooth_scroll(u, dy)
+    }
+    fn suspended(&mut self, u: &mut Ui, suspended: bool) {
+        self.app.suspended(u, suspended)
+    }
     fn request_close(&mut self, u: &mut Ui) {
         self.app.request_close(u)
     }
@@ -174,8 +190,13 @@ impl<M: Media> App for Accessible<M> {
         self.app.drop_files(u, s)
     }
     fn input(&mut self, u: &mut Ui, e: Input) {
-        match e {
-            Input::Key(16, _) if u.ctrl() => {
+        match &e {
+            Input::Key(k, text)
+                if u.ctrl()
+                    && !u.alt()
+                    && !u.super_key()
+                    && (text.eq_ignore_ascii_case("q") || (text.is_empty() && *k == 16)) =>
+            {
                 if let Some(w) = &self.windows {
                     w.close_others()
                 }
@@ -210,7 +231,7 @@ impl<M: Media> App for Accessible<M> {
                 self.click(u, self.focus.unwrap());
                 return;
             }
-            Input::Focus(f) => self.adapter.update_window_focus_state(f),
+            Input::Focus(f) => self.adapter.update_window_focus_state(*f),
             Input::PointerLeave | Input::Button(..) | Input::Key(..) => self.focus = None,
             _ => {}
         }
@@ -226,7 +247,7 @@ impl<M: Media> App for Accessible<M> {
         {
             c.rect(Rect(r.0 + 4, r.1 + r.3 - 3, r.2 - 8, 2), ACCENT)
         }
-        if !u.max && !self.app.fullscreen() {
+        if !u.max && !u.fullscreen && !self.app.fullscreen() {
             window_corners(c)
         }
         self.adapter

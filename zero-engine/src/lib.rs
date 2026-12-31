@@ -1,7 +1,7 @@
 //! SHM and xdg-shell. Derived locally from Mission Center Zero, GPL-3.0-or-later.
 pub mod paint;
 use memmap2::MmapMut;
-use paint::{Canvas, Type};
+use paint::{Canvas, Rect, Type};
 use std::{
     fs::File,
     io::{self, Read, Write},
@@ -18,9 +18,12 @@ use wayland_client::protocol::{
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop,
     protocol::{
-        wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat,
-        wl_shm, wl_shm_pool, wl_surface, wl_touch,
+        wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_region,
+        wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface, wl_touch,
     },
+};
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1 as frac_mgr, wp_fractional_scale_v1 as frac_scale,
 };
 use wayland_protocols::wp::idle_inhibit::zv1::client::{
     zwp_idle_inhibit_manager_v1 as idle, zwp_idle_inhibitor_v1 as inhibitor,
@@ -37,6 +40,7 @@ use wayland_protocols::{
     },
     xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
 };
+
 type Q = QueueHandle<Window>;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Edge = xdg_toplevel::ResizeEdge;
@@ -104,6 +108,7 @@ pub enum Action {
     #[default]
     None,
     Move,
+    DragWindow,
     Max,
     Fullscreen(bool),
     Raise,
@@ -118,6 +123,9 @@ pub struct Ui {
     pub cursor: (i32, i32),
     pub mods: u32,
     pub max: bool,
+    pub fullscreen: bool,
+    pub suspended: bool,
+    pub repeat: bool,
     pub quit: bool,
     pub redraw: bool,
     pub action: Action,
@@ -138,6 +146,9 @@ impl Ui {
     pub fn alt(&self) -> bool {
         self.mods & 8 != 0
     }
+    pub fn super_key(&self) -> bool {
+        self.mods & 64 != 0
+    }
 }
 pub trait App {
     fn request_close(&mut self, u: &mut Ui) {
@@ -157,6 +168,16 @@ pub trait App {
     fn media_window(&self) -> bool {
         false
     }
+    fn opaque_region(&self, _u: &Ui) -> Option<Rect> {
+        None
+    }
+    fn damage(&self, _u: &Ui) -> Option<Rect> {
+        None
+    }
+    fn smooth_scroll(&mut self, _u: &mut Ui, _dy: f64) -> bool {
+        false
+    }
+    fn suspended(&mut self, _u: &mut Ui, _suspended: bool) {}
     fn pinch(&mut self, _u: &mut Ui, _factor: f64, _turn: i32) {}
     fn drop_files(&mut self, _u: &mut Ui, _uris: String) {}
 
@@ -173,12 +194,75 @@ pub struct Options<'a> {
     pub bench: Option<Instant>,
     pub preview: Option<(Instant, String)>,
 }
+
+#[derive(Default)]
+struct ScrollAccum {
+    v120: i32,
+    px: f64,
+    frame_v120: i32,
+    frame_axis: f64,
+    saw_120: bool,
+    saw_axis: bool,
+}
+impl ScrollAccum {
+    fn queue_120(&mut self, value120: i32) {
+        self.saw_120 = true;
+        self.frame_v120 += value120;
+    }
+    fn queue_axis(&mut self, value: f64) {
+        self.saw_axis = true;
+        self.frame_axis += value;
+    }
+    /// Flush one wl_pointer.frame regardless of whether Axis arrived before or after AxisValue120.
+    fn flush_frame(&mut self) -> (i32, Option<f64>) {
+        let out = if self.saw_120 {
+            self.v120 += self.frame_v120;
+            let steps = self.v120 / 120;
+            if steps != 0 {
+                self.v120 -= steps * 120;
+            }
+            (steps, None)
+        } else if self.saw_axis {
+            (0, Some(self.frame_axis))
+        } else {
+            (0, None)
+        };
+        self.frame_v120 = 0;
+        self.frame_axis = 0.0;
+        self.saw_120 = false;
+        self.saw_axis = false;
+        out
+    }
+    fn push_axis_detent(&mut self, value: f64) -> i32 {
+        const DETENT: f64 = 15.0;
+        self.px += value;
+        let steps = (self.px / DETENT).trunc() as i32;
+        if steps != 0 {
+            self.px -= steps as f64 * DETENT;
+        }
+        steps
+    }
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+fn can_allocate_slot(slots_len: usize, all_slots_in_use: bool) -> bool {
+    !(slots_len >= 2 && all_slots_in_use)
+}
+
 struct Window {
     app: Ui,
     model: Box<dyn App>,
     font: Type,
     slots: Vec<Slot>,
     retired: Vec<Slot>,
+    compositor: Option<wl_compositor::WlCompositor>,
+    frac_mgr: Option<frac_mgr::WpFractionalScaleManagerV1>,
+    frac_scale: Option<frac_scale::WpFractionalScaleV1>,
+    outputs: Vec<(wl_output::WlOutput, i32)>,
+    has_preferred_scale: bool,
+    last_opaque: Option<Option<Rect>>,
     activation: Option<activation::XdgActivationV1>,
     wm: Option<xdg_wm_base::XdgWmBase>,
     surface: Option<wl_surface::WlSurface>,
@@ -191,6 +275,7 @@ struct Window {
     multitouch: bool,
     dragged: bool,
     pointer: Option<wl_pointer::WlPointer>,
+    scroll: ScrollAccum,
     gestures: Option<gestures::ZwpPointerGesturesV1>,
     pinch: Option<pinch::ZwpPointerGesturePinchV1>,
     pinch_scale: f64,
@@ -231,12 +316,19 @@ impl Window {
             self.app.height = h;
             self.scale = scale;
             self.retire_buffers();
+            self.last_opaque = None;
             self.app.dirty()
         }
     }
     fn edge(&self) -> Edge {
         let (x, y) = self.app.cursor;
-        if self.app.fixed || self.max || x < 0 || y < 0 || !self.model.allow_edge_resize() {
+        if self.app.fixed
+            || self.max
+            || self.app.fullscreen
+            || x < 0
+            || y < 0
+            || !self.model.allow_edge_resize()
+        {
             return Edge::None;
         }
         let (l, r, t, b) = (
@@ -285,6 +377,13 @@ impl Window {
     fn action(&mut self, q: &Q) {
         let Some(top) = self.top.as_ref() else { return };
         match std::mem::take(&mut self.app.action) {
+            // A drag past the movement threshold cannot be a title-bar double click.
+            Action::DragWindow => {
+                self.last_move = None;
+                if let Some(seat) = &self.seat {
+                    top._move(seat, self.event_serial);
+                }
+            }
             Action::Move => {
                 if self
                     .last_move
@@ -342,11 +441,13 @@ impl Window {
         }
     }
     fn render(&mut self, q: &Q, preview: Option<&str>) -> Result<bool> {
+        // Note: only check active `self.slots` so rapid resizes that move buffers
+        // to `self.retired` never deadlock allocation of a new-size slot.
         if !self.ready
             || self.waiting
             || self.suspended
             || !self.app.redraw
-            || (self.slots.len() + self.retired.len() >= 2 && self.slots.iter().all(|s| s.in_use))
+            || !can_allocate_slot(self.slots.len(), self.slots.iter().all(|s| s.in_use))
         {
             return Ok(false);
         }
@@ -360,10 +461,12 @@ impl Window {
             self.slots.len() - 1
         };
         let slot = &mut self.slots[idx];
+        let fresh = slot.generation == 0;
 
         // The slot is released by the compositor, and memfd pages are aligned to u32.
         let (head, p, tail) = unsafe { slot.pixels.align_to_mut::<u32>() };
         assert!(head.is_empty() && tail.is_empty());
+        self.font.clear_clip();
         let mut canvas = Canvas {
             p,
             w: self.app.width,
@@ -371,13 +474,37 @@ impl Window {
             k: self.scale,
             font: &mut self.font,
         };
-        self.model
-            .draw(&self.app, &mut canvas, idx, slot.generation == 0);
+        self.model.draw(&self.app, &mut canvas, idx, fresh);
+        self.font.clear_clip();
         slot.generation += 1;
         if let Some(path) = preview {
             slot.snapshot(path, w, h)?
         }
-        s.damage_buffer(0, 0, w, h);
+        let opaque = self.model.opaque_region(&self.app);
+        if self.last_opaque != Some(opaque) {
+            if let Some(r) = opaque
+                && let Some(comp) = &self.compositor
+            {
+                let region = comp.create_region(q, ());
+                region.add(r.0, r.1, r.2, r.3);
+                s.set_opaque_region(Some(&region));
+                region.destroy();
+            } else {
+                s.set_opaque_region(None);
+            }
+            self.last_opaque = Some(opaque);
+        }
+        let dmg = if fresh {
+            Rect(0, 0, w, h)
+        } else {
+            self.model
+                .damage(&self.app)
+                .map(|r| r.scale(self.scale).intersect(Rect(0, 0, w, h)))
+                .unwrap_or(Rect(0, 0, w, h))
+        };
+        if dmg.2 > 0 && dmg.3 > 0 {
+            s.damage_buffer(dmg.0, dmg.1, dmg.2, dmg.3);
+        }
         s.set_buffer_scale(self.scale);
         s.attach(Some(&slot.handle), 0, 0);
         s.frame(q, ());
@@ -409,10 +536,51 @@ impl Dispatch<token::XdgActivationTokenV1, ()> for Window {
     }
 }
 delegate_noop!(Window:ignore wl_compositor::WlCompositor);
+delegate_noop!(Window:ignore wl_region::WlRegion);
 delegate_noop!(Window:ignore wl_shm::WlShm);
 delegate_noop!(Window:ignore wl_shm_pool::WlShmPool);
 delegate_noop!(Window:ignore manager::WpCursorShapeManagerV1);
 delegate_noop!(Window:ignore cursor::WpCursorShapeDeviceV1);
+delegate_noop!(Window:ignore frac_mgr::WpFractionalScaleManagerV1);
+
+impl Dispatch<frac_scale::WpFractionalScaleV1, ()> for Window {
+    fn event(
+        w: &mut Self,
+        _: &frac_scale::WpFractionalScaleV1,
+        e: frac_scale::Event,
+        _: &(),
+        _: &Connection,
+        _: &Q,
+    ) {
+        if let frac_scale::Event::PreferredScale { scale } = e {
+            w.has_preferred_scale = true;
+            let k = ((scale as i32 + 119) / 120).clamp(1, 4);
+            w.resize(w.app.width, w.app.height, k);
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, ()> for Window {
+    fn event(
+        w: &mut Self,
+        out: &wl_output::WlOutput,
+        e: wl_output::Event,
+        _: &(),
+        _: &Connection,
+        _: &Q,
+    ) {
+        if let wl_output::Event::Scale { factor } = e {
+            let k = factor.clamp(1, 4);
+            if let Some(entry) = w.outputs.iter_mut().find(|(o, _)| o == out) {
+                entry.1 = k;
+            }
+            if !w.has_preferred_scale {
+                let max_k = w.outputs.iter().map(|(_, s)| *s).max().unwrap_or(1);
+                w.resize(w.app.width, w.app.height, max_k);
+            }
+        }
+    }
+}
 
 impl Dispatch<wl_registry::WlRegistry, ()> for Window {
     fn event(
@@ -432,7 +600,15 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Window {
             match interface.as_str() {
                 "wl_compositor" if v >= 4 => {
                     let comp = r.bind::<wl_compositor::WlCompositor, _, _>(name, v.min(6), q, ());
-                    w.surface = Some(comp.create_surface(q, ()))
+                    w.surface = Some(comp.create_surface(q, ()));
+                    w.compositor = Some(comp);
+                }
+                "wp_fractional_scale_manager_v1" => {
+                    w.frac_mgr = Some(r.bind(name, 1, q, ()));
+                }
+                "wl_output" if v >= 2 => {
+                    let out = r.bind::<wl_output::WlOutput, _, _>(name, v.min(4), q, ());
+                    w.outputs.push((out, 1));
                 }
                 "wl_data_device_manager" if !w.app.fixed && v >= 3 => {
                     w.clipboard.manager = Some(r.bind(name, 3, q, ()))
@@ -448,7 +624,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Window {
                 }
                 "wl_shm" => w.shm = Some(r.bind(name, 1, q, ())),
                 "xdg_wm_base" => w.wm = Some(r.bind(name, v.min(6), q, ())),
-                "wl_seat" if w.seat.is_none() => w.seat = Some(r.bind(name, v.min(7), q, ())),
+                "wl_seat" if w.seat.is_none() => w.seat = Some(r.bind(name, v.min(8), q, ())),
                 "wp_cursor_shape_manager_v1" => w.manager = Some(r.bind(name, 1, q, ())),
                 _ => (),
             }
@@ -464,8 +640,17 @@ impl Dispatch<wl_surface::WlSurface, ()> for Window {
         _: &Connection,
         _: &Q,
     ) {
-        if let wl_surface::Event::PreferredBufferScale { factor } = e {
-            w.resize(w.app.width, w.app.height, factor.clamp(1, 4))
+        match e {
+            wl_surface::Event::PreferredBufferScale { factor } => {
+                w.has_preferred_scale = true;
+                w.resize(w.app.width, w.app.height, factor.clamp(1, 4))
+            }
+            wl_surface::Event::Enter { output } if !w.has_preferred_scale => {
+                if let Some(&(_, k)) = w.outputs.iter().find(|(o, _)| *o == output) {
+                    w.resize(w.app.width, w.app.height, k);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -553,8 +738,14 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Window {
                 };
                 w.max = has(xdg_toplevel::State::Maximized);
                 w.app.max = w.max;
-                w.app.dirty();
+                w.app.fullscreen = has(xdg_toplevel::State::Fullscreen);
+                let prev_suspended = w.suspended;
                 w.suspended = has(xdg_toplevel::State::Suspended);
+                w.app.suspended = w.suspended;
+                if prev_suspended != w.suspended {
+                    w.model.suspended(&mut w.app, w.suspended);
+                }
+                w.app.dirty();
                 if !w.app.fixed && width > 0 && height > 0 {
                     w.resize(
                         width.clamp(w.app.min.0, 8192),
@@ -744,7 +935,7 @@ impl Dispatch<wl_touch::WlTouch, ()> for Window {
 impl Dispatch<wl_pointer::WlPointer, ()> for Window {
     fn event(
         w: &mut Self,
-        _: &wl_pointer::WlPointer,
+        p: &wl_pointer::WlPointer,
         e: wl_pointer::Event,
         _: &(),
         _: &Connection,
@@ -760,6 +951,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Window {
             } => {
                 w.serial = serial;
                 w.last_shape = None;
+                w.scroll.reset();
                 w.move_to(surface_x as i32, surface_y as i32)
             }
             Motion {
@@ -769,6 +961,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Window {
             } => w.move_to(surface_x as i32, surface_y as i32),
             Leave { .. } => {
                 w.serial = 0;
+                w.scroll.reset();
                 w.app.cursor = (-1, -1);
                 w.event(Input::PointerLeave)
             }
@@ -788,11 +981,43 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Window {
                 }
             }
             Button { button, .. } => w.event(Input::Button(button, false)),
+            AxisValue120 {
+                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                value120,
+            } if value120 != 0 => {
+                w.scroll.queue_120(value120);
+            }
             Axis {
                 axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
                 value,
                 ..
-            } if value != 0. => w.event(Input::Wheel(value.signum() as i32)),
+            } if value != 0. => {
+                w.scroll.queue_axis(value);
+                if p.version() < 5 {
+                    let (_, axis) = w.scroll.flush_frame();
+                    if let Some(dy) = axis && !w.model.smooth_scroll(&mut w.app, dy) {
+                        let steps = w.scroll.push_axis_detent(dy);
+                        if steps != 0 {
+                            w.event(Input::Wheel(steps));
+                        }
+                    }
+                }
+            }
+            AxisStop {
+                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                ..
+            } => w.scroll.reset(),
+            Frame => {
+                let (steps120, axis) = w.scroll.flush_frame();
+                if steps120 != 0 {
+                    w.event(Input::Wheel(steps120));
+                } else if let Some(dy) = axis && !w.model.smooth_scroll(&mut w.app, dy) {
+                    let steps = w.scroll.push_axis_detent(dy);
+                    if steps != 0 {
+                        w.event(Input::Wheel(steps));
+                    }
+                }
+            }
             _ => (),
         }
         w.update_cursor();
@@ -804,6 +1029,7 @@ struct Clipboard {
     manager: Option<ddm::WlDataDeviceManager>,
     device: Option<dd::WlDataDevice>,
     offer: Option<offer::WlDataOffer>,
+    active_offer: Option<offer::WlDataOffer>,
     reader: Option<UnixStream>,
     buf: Vec<u8>,
 }
@@ -839,6 +1065,10 @@ impl Clipboard {
             match r.read(&mut bytes) {
                 Ok(0) => {
                     self.reader = None;
+                    if let Some(o) = self.active_offer.take() {
+                        o.finish();
+                        o.destroy();
+                    }
                     return Some(String::from_utf8_lossy(&self.buf).into_owned());
                 }
                 Ok(n) if self.buf.len() + n <= 16 * 1024 * 1024 => {
@@ -854,6 +1084,9 @@ impl Clipboard {
                 }
                 _ => {
                     self.reader = None;
+                    if let Some(o) = self.active_offer.take() {
+                        o.destroy();
+                    }
                     return None;
                 }
             }
@@ -927,7 +1160,9 @@ impl Dispatch<dd::WlDataDevice, ()> for Window {
                 {
                     o.accept(serial, Some("text/uri-list".into()));
                     o.set_actions(ddm::DndAction::Copy, ddm::DndAction::Copy);
-                    w.drops.offer = Some(o);
+                    if let Some(old) = w.drops.offer.replace(o) {
+                        old.destroy();
+                    }
                 } else {
                     o.destroy()
                 }
@@ -939,15 +1174,21 @@ impl Dispatch<dd::WlDataDevice, ()> for Window {
             }
             dd::Event::Drop => {
                 if let Some(o) = w.drops.offer.take() {
+                    if let Some(old) = w.drops.active_offer.take() {
+                        old.destroy();
+                    }
                     if let Ok((r, s)) = UnixStream::pair()
                         && r.set_nonblocking(true).is_ok()
                     {
                         o.receive("text/uri-list".into(), s.as_fd());
                         w.drops.reader = Some(r);
                         w.drops.buf.clear();
-                        o.finish();
+                        // Keep offer alive until EOF so strict sources (Chromium/GTK4/Dolphin)
+                        // do not abort the transfer before the pipe is drained.
+                        w.drops.active_offer = Some(o);
+                    } else {
+                        o.destroy();
                     }
-                    o.destroy();
                 }
             }
             _ => (),
@@ -990,29 +1231,39 @@ impl Window {
             if let Some(t) = &keys.table {
                 let k = Keycode::from_evdev(key);
                 repeats = t.repeats(k);
-                for p in t.lookup(GroupIndex(self.group), ModifierMask(self.app.mods), k) {
+                // When Ctrl is held, strip Ctrl (4) and Alt/Mod1 (8) from the lookup mask so
+                // shortcuts like Ctrl+Q and Ctrl+Alt+S yield the layout's base character while
+                // preserving AltGr (Mod5 = 128) for normal typing like `[` / `]` on Spanish layouts.
+                let lookup_mods = ModifierMask(if self.app.ctrl() {
+                    self.app.mods & !(4 | 8)
+                } else {
+                    self.app.mods
+                });
+                for p in t.lookup(GroupIndex(self.group), lookup_mods, k) {
                     let sym = p.keysym();
-                    if keys.compose.is_none()
-                        && (sym.0 == 0xff20 || (0xfe50..=0xfe93).contains(&sym.0))
-                    {
-                        keys.compose = Context::default()
-                            .compose_table_builder()
-                            .build(Vec::new())
-                            .map(|t| {
-                                let state = t.create_state();
-                                (t, state)
-                            });
-                    }
-                    if let Some((t, state)) = &mut keys.compose {
-                        match t.feed(state, sym) {
-                            Some(FeedResult::Pending | FeedResult::Aborted) => return,
-                            Some(FeedResult::Composed {
-                                string: Some(s), ..
-                            }) => {
-                                text.push_str(s);
-                                continue;
+                    if !self.app.ctrl() {
+                        if keys.compose.is_none()
+                            && (sym.0 == 0xff20 || (0xfe50..=0xfe93).contains(&sym.0))
+                        {
+                            keys.compose = Context::default()
+                                .compose_table_builder()
+                                .build(Vec::new())
+                                .map(|t| {
+                                    let state = t.create_state();
+                                    (t, state)
+                                });
+                        }
+                        if let Some((t, state)) = &mut keys.compose {
+                            match t.feed(state, sym) {
+                                Some(FeedResult::Pending | FeedResult::Aborted) => return,
+                                Some(FeedResult::Composed {
+                                    string: Some(s), ..
+                                }) => {
+                                    text.push_str(s);
+                                    continue;
+                                }
+                                _ => (),
                             }
-                            _ => (),
                         }
                     }
                     if let Some(ch) = p.char() {
@@ -1021,7 +1272,9 @@ impl Window {
                 }
             }
         }
+        self.app.repeat = repeat;
         self.event(Input::Key(key, text));
+        self.app.repeat = false;
         if !repeat && repeats && !matches!(key, 28 | 96) && self.interval != 0 {
             self.repeat = Some((key, Instant::now() + Duration::from_millis(self.delay)));
         }
@@ -1120,6 +1373,9 @@ pub fn run(model: impl App + 'static, opt: Options) -> Result<()> {
         cursor: (-1, -1),
         mods: 0,
         max: false,
+        fullscreen: false,
+        suspended: false,
+        repeat: false,
         quit: false,
         redraw: true,
         action: Action::None,
@@ -1132,6 +1388,12 @@ pub fn run(model: impl App + 'static, opt: Options) -> Result<()> {
         font: Type::new(mono),
         slots: vec![],
         retired: vec![],
+        compositor: None,
+        frac_mgr: None,
+        frac_scale: None,
+        outputs: Vec::new(),
+        has_preferred_scale: false,
+        last_opaque: None,
         activation: None,
         wm: None,
         surface: None,
@@ -1144,6 +1406,7 @@ pub fn run(model: impl App + 'static, opt: Options) -> Result<()> {
         multitouch: false,
         dragged: false,
         pointer: None,
+        scroll: ScrollAccum::default(),
         gestures: None,
         pinch: None,
         pinch_scale: 1.,
@@ -1176,6 +1439,9 @@ pub fn run(model: impl App + 'static, opt: Options) -> Result<()> {
         w.clipboard.device = Some(m.get_data_device(s, &q, ()));
     }
     let surf = w.surface.as_ref().ok_or("Falta wl_compositor")?;
+    if let Some(mgr) = &w.frac_mgr {
+        w.frac_scale = Some(mgr.get_fractional_scale(surf, &q, ()));
+    }
     if w.shm.is_none() {
         return Err("Falta wl_shm".into());
     }
@@ -1217,7 +1483,7 @@ pub fn run(model: impl App + 'static, opt: Options) -> Result<()> {
         if w.app.quit {
             break;
         }
-        if w.model.inhibit_idle() {
+        if !w.suspended && w.model.inhibit_idle() {
             if w.inhibitor.is_none()
                 && let (Some(manager), Some(surface)) = (&w.idle, &w.surface)
             {
@@ -1232,6 +1498,7 @@ pub fn run(model: impl App + 'static, opt: Options) -> Result<()> {
         if dims != (w.app.width, w.app.height) {
             dims = (w.app.width, w.app.height);
             w.retire_buffers();
+            w.last_opaque = None;
             w.app.dirty();
             if opt.fixed {
                 let top = w.top.as_ref().unwrap();
@@ -1291,4 +1558,46 @@ pub fn run(model: impl App + 'static, opt: Options) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resize_retire_does_not_deadlock() {
+        // After retire_buffers(), slots is empty while retired may have >= 2 buffers.
+        // can_allocate_slot must STILL allow allocating a fresh slot!
+        assert!(can_allocate_slot(0, true));
+        assert!(can_allocate_slot(1, true));
+        assert!(can_allocate_slot(2, false));
+        assert!(!can_allocate_slot(2, true));
+    }
+
+    #[test]
+    fn high_res_scroll_accumulates_detents() {
+        let mut s = ScrollAccum::default();
+        // High-res wheel sending 4 x 30 = 120 (1 detent), with Axis arriving BEFORE AxisValue120
+        for i in 0..4 {
+            s.queue_axis(3.75);
+            s.queue_120(30);
+            let (steps, axis) = s.flush_frame();
+            assert!(axis.is_none(), "Axis must be ignored when AxisValue120 is present in the same frame");
+            assert_eq!(steps, if i == 3 { 1 } else { 0 });
+        }
+        // Standard mouse wheel: Axis(15.0) before AxisValue120(120) must emit EXACTLY 1 step (no double scroll)
+        s.queue_axis(15.0);
+        s.queue_120(120);
+        assert_eq!(s.flush_frame(), (1, None));
+        // Smooth touchpad without v120: micro-deltas accumulate until 15.0
+        for _ in 0..14 {
+            s.queue_axis(1.0);
+            let (steps, axis) = s.flush_frame();
+            assert_eq!(steps, 0);
+            assert_eq!(s.push_axis_detent(axis.unwrap()), 0);
+        }
+        s.queue_axis(1.0);
+        let (_, axis) = s.flush_frame();
+        assert_eq!(s.push_axis_detent(axis.unwrap()), 1);
+    }
 }
