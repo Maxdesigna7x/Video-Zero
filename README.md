@@ -4,6 +4,8 @@
 
 Reproductor local de Rust y Wayland. GStreamer sincroniza audio, vídeo y subtítulos. El cliente conserva el último fotograma disponible y usa libyuv para escalarlo directamente al búfer Wayland. El bucle espera eventos de reproducción y del escritorio. El dibujo de controles se suspende al ocultarlos.
 
+![Vídeo Zero en reproducción con la barra de tiempo y los controles de volumen](capturas/reproduccion.png)
+
 Para compilar y reproducir se necesitan Rust estable con Cargo, Wayland, pkg-config, GStreamer, gst-plugins-base con pbutils, gst-plugins-good, gst-libav, dav1d, libyuv y un portal XDG.
 
 ## Instalación
